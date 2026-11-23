@@ -1,0 +1,28 @@
+{
+  "size": 0,
+  "aggs": {
+    "duplicate_check": {
+      "composite": {
+        "size": 10,
+        "sources": [
+          { "file":   { "terms": { "field": "log.file.path" } } },
+          { "offset": { "terms": { "field": "log.offset" } } }
+        ]
+      },
+      "aggs": {
+        "only_dups": { "bucket_selector": { "buckets_path": { "c": "_count" }, "script": "params.c > 1" } }
+      }
+    },
+    "sshd_samples": {
+      "filter": { "match": { "message": "sshd" } },
+      "aggs": { "samples": { "top_hits": { "size": 3, "_source": ["@timestamp", "message"] } } }
+    },
+    "failed_login_samples": {
+      "filter": { "match_phrase": { "message": "Failed password" } },
+      "aggs": { "samples": { "top_hits": { "size": 3, "_source": ["@timestamp", "message"] } } }
+    },
+    "filebeat_noise_count": {
+      "filter": { "match_phrase": { "message": "filebeat[" } }
+    }
+  }
+}

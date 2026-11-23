@@ -1,0 +1,31 @@
+# Cấu hình Docker Compose triển khai Elasticsearch 8.17.0 & Kibana 8.17.0
+# Máy chủ: siem-server (Ubuntu Server 24.04.5 LTS - Host-only IP: 192.168.56.10)
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+    container_name: siem-elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    ports:
+      - "192.168.56.10:9200:9200"
+      - "192.168.56.10:9300:9300"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.17.0
+    container_name: siem-kibana
+    restart: unless-stopped
+    depends_on:
+      - elasticsearch
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports:
+      - "192.168.56.10:5601:5601"
+
+volumes:
+  es_data:
