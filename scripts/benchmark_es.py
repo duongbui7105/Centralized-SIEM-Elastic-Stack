@@ -1,5 +1,6 @@
-"""Script đo đạc hiệu năng & độ trễ thực tế từ cụm Elasticsearch (siem-server), lưu JSON kỹ thuật."""
+"""Script đo đạc hiệu năng & độ trễ thực tế từ cụm Elasticsearch (siem-server)."""
 
+import argparse
 import json
 import sys
 import time
@@ -83,10 +84,12 @@ def _collect_lag_stats(client: httpx.Client, es_url: str, index_pattern: str, fi
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Đo hiệu năng & độ trễ thực tế từ cụm Elasticsearch SIEM.")
+    parser.add_argument("--out", type=str, default=None, help="Đường dẫn file JSON tùy chọn để lưu kết quả đo.")
+    args = parser.parse_args()
+
     es_url = settings.ES_URL.rstrip("/")
     measured_at = datetime.now(timezone.utc).isoformat()
-    out_dir = PROJECT_ROOT / "docs" / "test-cases"
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     with httpx.Client(timeout=15.0, trust_env=False) as client:
         cluster = client.get(f"{es_url}/_cluster/health").json()
@@ -243,15 +246,23 @@ def main() -> None:
         },
     }
 
-    json_path = out_dir / "benchmark_metrics_latest.json"
-    json_path.write_text(json.dumps(report_data, ensure_ascii=False, indent=2), encoding="utf-8")
-
     ing_s = ingestion_lag["steady_state"]
     det_s = detection_lag["steady_state"]
-    print(f"[OK] Saved metrics JSON: {json_path}")
-    print(f"[COUNTS] raw={raw_count}, norm={norm_count}, noise_delta={noise_filtered} ({noise_pct}%), alerts={alerts_count}, rules={rules_count}")
-    print(f"[LAG] ingestion_avg={ing_s['avg_ms']}ms (p50={ing_s['p50_ms']}, p95={ing_s['p95_ms']}) | detection_avg={det_s['avg_ms']}ms")
-    print(f"[QUERY] overview={query_benchmarks['overview_aggs']['avg_ms']}ms | network={query_benchmarks['network_8_aggs']['avg_ms']}ms | events={query_benchmarks['events_paginated']['avg_ms']}ms | alerts={query_benchmarks['alerts_list']['avg_ms']}ms")
+    print(f"=== SIEM ELASTICSEARCH BENCHMARK ({measured_at}) ===")
+    print(f"Cluster  : {cluster.get('cluster_name')} ({cluster.get('status')}, active_shards={cluster.get('active_shards')})")
+    print(f"Counts   : raw={raw_count:,} | norm={norm_count:,} | noise_delta={noise_filtered:,} ({noise_pct}%) | alerts={alerts_count:,} | rules={rules_count}")
+    print(f"Sources  : {by_log_group}")
+    print(f"Alerts   : {dict(sorted(alerts_by_rule.items()))}")
+    print(f"Ing Lag  : avg={ing_s['avg_ms']}ms | p50={ing_s['p50_ms']}ms | p95={ing_s['p95_ms']}ms (n={ing_s['count']:,})")
+    print(f"Det Lag  : avg={det_s['avg_ms']}ms | p50={det_s['p50_ms']}ms | p95={det_s['p95_ms']}ms (n={det_s['count']:,})")
+    print(f"Queries  : overview={query_benchmarks['overview_aggs']['avg_ms']}ms | network={query_benchmarks['network_8_aggs']['avg_ms']}ms | events={query_benchmarks['events_paginated']['avg_ms']}ms | alerts={query_benchmarks['alerts_list']['avg_ms']}ms")
+    print(f"ES Node  : cpu={siem_server_resources['cpu_percent']}% | ram={siem_server_resources['ram_used_gb']}/{siem_server_resources['ram_total_gb']}GB ({siem_server_resources['ram_percent']}%) | jvm={siem_server_resources['jvm_heap_used_mb']}/{siem_server_resources['jvm_heap_max_mb']}MB ({siem_server_resources['jvm_heap_percent']}%) | disk={siem_server_resources['disk_percent']}%")
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[OK] Saved JSON metrics to: {out_path}")
 
 
 if __name__ == "__main__":
