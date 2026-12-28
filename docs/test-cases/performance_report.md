@@ -95,6 +95,6 @@
 ## 6. Cách chạy lại phép đo
 
 ```powershell
-cd "$HOME\SIEM-Project\backend"
-.\.venv\Scripts\python.exe scripts\collect_performance_metrics.py
+cd "$HOME\SIEM-Project"
+.\backend\.venv\Scripts\python.exe scripts\benchmark_es.py
 ```

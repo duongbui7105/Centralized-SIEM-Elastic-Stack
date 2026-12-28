@@ -1,4 +1,4 @@
-"""Unit tests kiểm tra các module cốt lõi Tuần 4/5 (time_utils, CSV export, host metrics, rule schema/helpers, API routes)."""
+"""Unit tests cho API routes, time_utils, CSV export, host metrics và rule schema/helpers."""
 
 import sys
 import unittest
@@ -19,7 +19,7 @@ from app.services.metrics_service import get_local_host_metrics  # noqa: E402
 from app.services.rule_service import BUILTIN_RULE_IDS, build_condition_summary  # noqa: E402
 
 
-class TestWeek4AndRuleCore(unittest.TestCase):
+class TestApiAndServices(unittest.TestCase):
     def test_time_range_utils(self) -> None:
         expected = {
             "15m": ("now-15m", "1m"),
@@ -109,7 +109,7 @@ class TestWeek4AndRuleCore(unittest.TestCase):
         valid_payload = RuleUpsertPayload(name="SSH Fast Test", rule_type="threshold", threshold_count=4, window_seconds=60)
         self.assertEqual(valid_payload.threshold_count, 4)
         with self.assertRaises(ValidationError):
-            RuleUpsertPayload(name="ab")  # min_length=3
+            RuleUpsertPayload(name="ab")
 
     def test_routes_open_without_auth(self) -> None:
         test_app = FastAPI()

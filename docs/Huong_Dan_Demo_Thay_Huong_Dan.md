@@ -1,7 +1,7 @@
 # HƯỚNG DẪN TRÌNH BÀY & KỊCH BẢN DEMO CHO THẦY HƯỚNG DẪN
 
-> **Đề tài:** Project 3 – Centralized SIEM & Network Security Monitoring System  
-> **Mốc tiến độ:** Hoàn thành hết Tuần 3/5 (~85% kỹ thuật cốt lõi)  
+> **Đề tài:** Project 3 – Centralized SIEM & Network Security Monitoring System (v2.0)  
+> **Mốc tiến độ:** Hoàn thành trọn vẹn 5/5 tuần kỹ thuật  
 > **Thời lượng trình bày dự kiến:** 10–12 phút (5 Màn Demo Live + Hỏi đáp)
 
 ---
@@ -30,17 +30,12 @@ Thực hiện theo đúng thứ tự bên dưới trước khi mời thầy xem 
 2. **Bật 2 máy ảo trong VirtualBox:**
    * Bật **`siem-server`** (`192.168.56.10`) trước và đợi khoảng **15 giây** để Ubuntu khởi động xong và Elasticsearch mở cổng `9200`.
    * Bật **`network-lab`** (`192.168.56.20`) — cả `ufw`, `suricata` và `filebeat` đều đã bật tự động cùng hệ thống.
-3. **Khởi động Backend & Frontend trên Windows** (mở 2 cửa sổ PowerShell riêng):
-   * **Cửa sổ 1 – FastAPI Backend + Background SIEM Worker (`:8000`):**
-     ```powershell
-     cd "$HOME\SIEM-Project\backend"
-     .\.venv\Scripts\uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-     ```
-   * **Cửa sổ 2 – React SOC Frontend (`:5173`):**
-     ```powershell
-     cd "$HOME\SIEM-Project\frontend"
-     npm run dev
-     ```
+3. **Khởi động Backend & Frontend 1 chạm trên Windows:**
+   ```powershell
+   cd "$HOME\SIEM-Project"
+   .\start_siem.ps1
+   ```
+   * *(Hoặc bật thủ công bằng 2 cửa sổ PowerShell riêng chạy `uvicorn` cổng `8000` và `npm run dev` cổng `5173`).*
    * *Lưu ý quan trọng:* Sau khi thấy cả 2 cửa sổ báo chạy ổn định, **thu nhỏ cả 2 cửa sổ xuống Taskbar** để tránh bấm chuột nhầm vào nền đen làm Windows QuickEdit tạm treo tiến trình.
 4. **Kiểm tra thông mạch trong 10 giây** (mở **Cửa sổ 3 – PowerShell** dùng cho việc bắn lệnh kiểm thử):
    ```powershell
@@ -65,8 +60,8 @@ Thực hiện theo đúng thứ tự bên dưới trước khi mời thầy xem 
 * **Điểm cần chỉ cho thầy xem:**
   * **Thẻ Elasticsearch:** Đối chiếu trực tiếp hai con số `Raw Documents (filebeat-*)` và `Normalized Events (siem-events-*)` (Raw luôn lớn hơn vì Worker đã tự động lọc bỏ log nhiễu tự sinh của Filebeat và `event_type: "stats"` của Suricata).
   * **Trạng thái Cluster:** `GREEN` dù chạy trên 1 node duy nhất (do cấu hình `number_of_replicas: 0` trong `SINGLE_NODE_SETTINGS`).
-  * **Thẻ Background Worker & Collector:** Chỉ cho thầy chu kỳ quét **5 giây/lần**, con trỏ Checkpoint lưu bền vững trong `siem-state`, và thông tin Filebeat 8.17.0 trên `network-lab` (`192.168.56.20`).
-  * **Tab `1. Overview Dashboard`:** Chỉ các thẻ KPI (*SSH thành công/thất bại*, *Sudo*, *Active Alerts* chia theo `Critical / High / Medium / Low`) và bảng *8 sự kiện mới nhất*.
+  * **Thẻ Background Worker & Tài nguyên:** Chỉ cho thầy chu kỳ quét **5 giây/lần**, con trỏ Checkpoint lưu bền vững trong `siem-state`, thông tin Filebeat 8.17.0 trên `network-lab` (`192.168.56.20`), và **cụm đồng hồ CPU / RAM / JVM Heap / Disk thực tế** của `siem-server` lẫn Windows Host.
+  * **Tab `1. Overview Dashboard`:** Chỉ bộ chọn **khung thời gian toàn cục** (`15m / 1h / 6h / 24h / 7d / Tất cả`), công tắc **`Auto-refresh 10s`**, 2 biểu đồ xu hướng **Events Over Time / Alerts Over Time**, 4 thẻ KPI và bảng *8 sự kiện mới nhất*.
 * **Lời thoại mẫu ngắn gọn:**
   > *"Thưa thầy, hệ thống của em gồm 3 máy: máy nguồn `network-lab` (`.56.20`) chạy Filebeat đẩy 4 nguồn log thật sang Elasticsearch trên `siem-server` (`.56.10:9200`), còn máy Windows chạy lõi Python SIEM + FastAPI + React. Em không truy vấn thẳng `filebeat-*` vì log thô bị kiểu `match_only_text`, lệch giờ đọc file và lẫn nhiều log nhiễu. Thay vào đó, `SIEMBackgroundWorker` chạy nền 5 giây/lần dùng `search_after` theo cặp `[@timestamp, log.offset]` để lọc nhiễu, chuẩn hóa sang chuẩn ECS vào `siem-events-YYYY.MM` và lưu cảnh báo bền vững vào `siem-alerts`."*
 
@@ -113,7 +108,7 @@ Thực hiện theo đúng thứ tự bên dưới trước khi mời thầy xem 
      * Chỉ **`RULE-003`** (*SSH Compromise Following Brute-Force – `SEQUENCE`*, **`Critical`**) vừa xuất hiện trên đầu.
      * Bấm nút **`Timeline`** ở dòng `RULE-003` → chỉ rõ sơ đồ **`<Timeline>`** trong ngăn kéo: **3 bước đỏ (`stage_1_failed`) nối tiếp bởi 1 bước xanh (`stage_2_success`)** theo đúng thứ tự thời gian thực.
      * Chỉ **`RULE-006`** (*Sensitive Credential File Access via Sudo – `SINGLE`*, **`Critical`**) vừa bắt được lệnh đọc `/etc/shadow`.
-  2. **Demo nghiệp vụ SOC Analyst:** Đổi trạng thái một Alert từ `New` sang `Investigating` hoặc `Resolved`, sau đó nhấn **`F5`** tải lại trình duyệt để chứng minh trạng thái lưu bền vững trong `siem-alerts` (và Worker dùng lệnh `_bulk create` nên không ghi đè mất trạng thái điều tra).
+  2. **Demo nghiệp vụ SOC Analyst:** Đổi trạng thái một Alert từ `New` sang `Investigating` hoặc `Resolved`, thêm 1 **Ghi chú điều tra (`Analyst Note`)** trong tab **`Điều tra & Ghi chú`**, nhấn nút **`Xuất Incident JSON` / `Xuất CSV`** (UTF-8 BOM), rồi nhấn **`F5`** tải lại trình duyệt để chứng minh cả trạng thái lẫn ghi chú được lưu bền vững trong `siem-alerts`.
 * **Lời thoại mẫu ngắn gọn:**
   > *"Đây là phần lõi Correlation Engine của đồ án. Khi có ≥ 3 lần đăng nhập SSH thất bại từ cùng một IP rồi mới nối tiếp bởi 1 lần thành công trong cửa sổ 300 giây, `RULE-003` kích hoạt bằng cơ chế Trigger-on-Stage-B và dựng lại toàn bộ chuỗi `Timeline`. Nếu thứ tự bị đảo ngược (đăng nhập đúng trước rồi mới gõ nhầm sau), thuật toán sẽ loại bỏ hoàn toàn để không báo động giả. Hành vi dùng `sudo` đọc `/etc/shadow` ngay sau đó cũng bị `RULE-006` bắt tức thời ở mức `Critical`."*
 
@@ -147,14 +142,11 @@ Thực hiện theo đúng thứ tự bên dưới trước khi mời thầy xem 
 
 ---
 
-## PHẦN 3: CHỐT HẠ TIẾN ĐỘ & LỘ TRÌNH 3 TUẦN CUỐI (30 GIÂY)
+## PHẦN 3: CHỐT HẠ TIẾN ĐỘ & KẾT QUẢ KIỂM THỬ THỰC TẾ (30 GIÂY)
 
 Cuối buổi demo, bạn tóm tắt ngắn gọn bức tranh dự án trước khi mời thầy góp ý:
 
-> *"Thưa thầy, đến hết Tuần 3 em đã hoàn thành khoảng **85% phần kỹ thuật cốt lõi** (thu thập 4 nguồn log thật, kho đa tầng chuẩn ECS, Correlation Engine 3 cấp độ, mở rộng NSM với UFW & Suricata và giao diện SOC 6 phân hệ). Trong 3 tuần còn lại em sẽ hoàn thiện nốt:*
-> * ***Tuần 4/5:*** *Thêm biểu đồ xu hướng Time-Series, bộ lọc khung thời gian toàn cục, Auto-refresh; bổ sung Ghi chú điều tra (`Analyst Notes`) + Xuất báo cáo sự cố (`JSON/CSV`); và hoàn thiện đăng nhập bảo mật `JWT` cùng chỉ số CPU/RAM/Disk trên tab System Monitoring.*
-> * ***Tuần 5/5:*** *Thực nghiệm chuẩn hóa 5 kịch bản tấn công, đo đạc bảng số liệu định lượng độ trễ (`ingestion_lag_ms`, `detection_lag_ms`) và tài nguyên 2 máy ảo, viết bộ kiểm thử tự động `pytest` và script bật nhanh `start_siem.ps1`.*
-> * ***Tuần 6/6:*** *Đóng băng mã nguồn, hoàn thiện Báo cáo đồ án 5 Chương và Slide bảo vệ ạ."*
+> *"Thưa thầy, đến hiện tại em đã hoàn thành trọn vẹn **5/5 tuần kỹ thuật** của phiên bản **v2.0** (thu thập 4 nguồn log thật, kho đa tầng chuẩn ECS, Correlation Engine 3 cấp độ, mở rộng NSM với UFW & Suricata, biểu đồ Time-Series, ghi chú điều tra + xuất CSV/JSON, giám sát tài nguyên CPU/RAM/JVM/Disk thực tế, script khởi động 1 chạm `start_siem.ps1`, 19/19 Unit Tests tự động và báo cáo Benchmark thật trên cụm Lab). Công việc còn lại là **tổng hợp báo cáo đồ án chính thức & slide bảo vệ** ạ."*
 
 ---
 
@@ -168,7 +160,7 @@ Cuối buổi demo, bạn tóm tắt ngắn gọn bức tranh dự án trước 
 | **4** | **Sao dùng `search_after [@timestamp, log.offset]`? Tắt máy giữa chừng có bị trùng log không?** | `from/size` bị ES chặn cứng ở **10.000 bản ghi**; còn `search_after` đọc vô hạn và ghép **`log.offset`** làm khóa phụ để không bỏ sót khi nhiều log rơi vào cùng 1 mili-giây. Nếu tắt máy trước khi lưu Checkpoint, bật lại Worker sẽ đọc bù nhưng **không bao giờ trùng**, vì mỗi sự kiện gán ID cố định **`EVT-<raw_doc_id>`** ghi đè đúng vị trí cũ (*Idempotent*), còn Single Alert dùng lệnh `_bulk create` để không ghi đè trạng thái `Resolved`. |
 | **5** | **Dò 100 mật khẩu có nổ 96 Alert không? Đảo thứ tự `Đúng → Sai 3 lần` có báo nhầm không?** | **Không bị bão Alert:** Nhờ cơ chế **Deduplication & Cooldown** theo `dedup_key = RULE-002:source_ip:<IP>`, cả 100 lần thử gom gọn vào **1 Alert duy nhất** (tự tăng `matched_count` & ghép `timeline`). **Không báo nhầm:** Thuật toán `Sequence` sắp xếp theo `timestamp` thật và chỉ công nhận `Stage B (thành công)` **khi trước nó đã đủ ≥ 3 lần `Stage A (thất bại)`**; ngoài ra chỉ kích hoạt khi thấy `Stage B` (*Trigger-on-Stage-B*) giúp giảm >90% truy vấn thừa. Sửa Rule trên Web lưu vào `siem-rules` có hiệu lực sau **5 giây** không cần restart. |
 | **6** | **Sao React không gọi thẳng ES `:9200`? Chứng minh dữ liệu thật 100% thế nào?** | React buộc đi qua FastAPI để **(1)** không lộ URL/quyền xóa ES trên trình duyệt (`F12`), **(2)** tập trung kiểm định Pydantic, bảo vệ 10 Built-in Rules và đối chiếu Raw JSON gốc ở Server, **(3)** duy trì Worker chạy ngầm 24/7. Chứng minh dữ liệu thật bằng cách **bắn lệnh tấn công trực tiếp lúc demo** và bấm **`Xem` → tab `Raw JSON (_source)`** hiện đủ `.ds-filebeat-8.17.0-*`, `agent.id`, `inode`, `offset` và IP/MAC thật của `network-lab`. *(Pool HTTP trong `es_service.py` dùng `trust_env=False` & tự hủy socket chết khi laptop nghỉ để tự hồi phục).* |
-| **7** | **Sao chưa tự động chặn IP (IPS)? Còn hạn chế nào sẽ làm tiếp?** | Em chủ động giữ mô hình **giám sát thụ động (Human-in-the-loop)** vì tự động chặn IP có nguy cơ **Self-DoS / tự khóa quyền SSH quản trị** khi gặp báo động giả hoặc giả mạo IP nguồn (đặc biệt trong Lab dùng chung IP `192.168.56.1`). **Lộ trình 3 tuần cuối:** **Tuần 4** thêm biểu đồ Time-Series + lọc thời gian + Auto-refresh, Ghi chú điều tra (`Analyst Notes`) + Xuất báo cáo (`JSON/CSV`) và đăng nhập `JWT` + chỉ số CPU/RAM/Disk; **Tuần 5** chạy 5 kịch bản tấn công, đo bảng độ trễ `ingestion/detection_lag_ms` & viết `pytest`; **Tuần 6** hoàn thiện Báo cáo & Slide bảo vệ. |
+| **7** | **Sao chưa tự động chặn IP (IPS)? Hướng mở rộng tiếp theo là gì?** | Em chủ động giữ mô hình **giám sát thụ động (Human-in-the-loop)** vì tự động chặn IP có nguy cơ **Self-DoS / tự khóa quyền SSH quản trị** khi gặp báo động giả hoặc giả mạo IP nguồn (đặc biệt trong Lab dùng chung IP `192.168.56.1`). Trong môi trường triển khai thực tế (Production), có thể mở rộng thêm **TLS + X-Pack Security cho Elasticsearch**, **xác thực người dùng + phân quyền đa cấp cho SOC Console**, và tích hợp cảnh báo Email/Telegram/Webhook. |
 
 ---
 

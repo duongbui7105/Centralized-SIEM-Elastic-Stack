@@ -1,4 +1,4 @@
-"""Script thu thập số liệu hiệu năng & độ trễ thực tế từ cụm Elasticsearch đang chạy (siem-server)."""
+"""Script đo đạc hiệu năng & độ trễ thực tế từ cụm Elasticsearch (siem-server), lưu JSON kỹ thuật."""
 
 import json
 import sys
@@ -9,8 +9,8 @@ from typing import Any, Dict, List
 
 import httpx
 
-BACKEND_DIR = Path(__file__).resolve().parent.parent
-PROJECT_ROOT = BACKEND_DIR.parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+BACKEND_DIR = PROJECT_ROOT / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
@@ -37,10 +37,7 @@ def _measure_query_ms(client: httpx.Client, url: str, body: Dict[str, Any], runs
 def _collect_lag_stats(client: httpx.Client, es_url: str, index_pattern: str, field: str, steady_cap_ms: int) -> Dict[str, Any]:
     all_stats_resp = client.post(
         f"{es_url}/{index_pattern}/_search",
-        json={
-            "size": 0,
-            "aggs": {"s": {"stats": {"field": field}}},
-        },
+        json={"size": 0, "aggs": {"s": {"stats": {"field": field}}}},
         params={"ignore_unavailable": "true"},
     )
     all_stats_resp.raise_for_status()
@@ -249,132 +246,12 @@ def main() -> None:
     json_path = out_dir / "benchmark_metrics_latest.json"
     json_path.write_text(json.dumps(report_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Sinh bao cao Markdown tieng Viet tu 100% so lieu that
     ing_s = ingestion_lag["steady_state"]
     det_s = detection_lag["steady_state"]
-    lines = [
-        "# BÁO CÁO ĐO ĐẠC HIỆU NĂNG & ĐỘ TRỄ THỰC TẾ (WEEK 5 BENCHMARK)",
-        "",
-        f"> **Thời điểm đo (UTC):** `{measured_at}`  ",
-        f"> **Cụm Elasticsearch:** `{es_url}` (`{cluster.get('cluster_name')}`, `{cluster.get('status')}`, active shards: `{cluster.get('active_shards')}`, unassigned: `{cluster.get('unassigned_shards')}`)  ",
-        "> **Nguồn số liệu:** 100% dữ liệu thật truy vấn trực tiếp từ hệ thống Lab, lưu tại `docs/test-cases/benchmark_metrics_latest.json`.",
-        "",
-        "---",
-        "",
-        "## 1. Tổng quan Khối lượng Dữ liệu & Hiệu quả Lọc nhiễu",
-        "",
-        "| Chỉ số | Giá trị thực tế | Ghi chú kỹ thuật |",
-        "| :--- | ---: | :--- |",
-        f"| **Tổng Raw Documents (`filebeat-*`)** | `{raw_count:,}` | Toàn bộ dữ liệu gốc lưu bất biến |",
-        f"| **Tổng Normalized Events (`siem-events-*`)** | `{norm_count:,}` | Dữ liệu sạch đã chuẩn hóa ECS |",
-        f"| **Chênh lệch lọc nhiễu & tồn chờ xử lý** | `{noise_filtered:,}` (`{noise_pct}%`) | Tự lọc log `filebeat[` (30s) & Suricata `stats` (8s) |",
-        f"| **Tổng Security Alerts (`siem-alerts`)** | `{alerts_count:,}` | Cảnh báo bền vững (đã qua deduplication) |",
-        f"| **Tổng Detection/Correlation Rules (`siem-rules`)** | `{rules_count}` | 10 Built-in Rules (`RULE-001` → `RULE-010`) |",
-        "",
-        "### Phân bố Events theo Nguồn Log (`log_group`)",
-        "",
-        "| Nguồn log | Số bản ghi chuẩn hóa |",
-        "| :--- | ---: |",
-    ]
-    for k, v in sorted(by_log_group.items(), key=lambda kv: -kv[1]):
-        lines.append(f"| `{k}` | `{v:,}` |")
-
-    lines.extend(
-        [
-            "",
-            "### Tình trạng Các Indices trong Elasticsearch",
-            "",
-            "| Index | Health | Docs count | Dung lượng |",
-            "| :--- | :---: | ---: | ---: |",
-        ]
-    )
-    for idx in sorted(cat_indices, key=lambda x: x.get("index", "")):
-        lines.append(
-            f"| `{idx.get('index')}` | `{idx.get('health')}` | `{idx.get('docs.count')}` | `{idx.get('store.size')}` |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "---",
-            "",
-            "## 2. Thống kê Cảnh báo (`siem-alerts`)",
-            "",
-            "| Mã Rule | Số Alerts |",
-            "| :--- | ---: |",
-        ]
-    )
-    for k, v in sorted(alerts_by_rule.items()):
-        lines.append(f"| `{k}` | `{v}` |")
-
-    lines.extend(
-        [
-            "",
-            f"- **Theo cấp độ (`rule_type`):** `{json.dumps(alerts_by_type, ensure_ascii=False)}`",
-            f"- **Theo mức độ (`severity`):** `{json.dumps(alerts_by_severity, ensure_ascii=False)}`",
-            f"- **Theo trạng thái (`status`):** `{json.dumps(alerts_by_status, ensure_ascii=False)}`",
-            "",
-            "---",
-            "",
-            "## 3. Đo lường Độ trễ Xử lý (`ingestion_lag_ms` & `detection_lag_ms`)",
-            "",
-            "> **Lưu ý học thuật:** Các lô đọc bù lịch sử khi mới khởi động Filebeat/Worker có độ trễ lớn theo tuổi log cũ. Do đó bảng dưới tách rõ **Luồng trực tuyến ổn định (Steady-state)** để đánh giá đúng hiệu năng thời gian thực.",
-            "",
-            "| Chỉ số độ trễ (Luồng trực tuyến) | Mẫu | Min (ms) | Avg (ms) | Median P50 (ms) | P95 (ms) | Max (ms) |",
-            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
-            f"| **`ingestion_lag_ms`** (`≤ 60.000 ms`) | `{ing_s['count']:,}` | `{ing_s['min_ms']}` | `{ing_s['avg_ms']}` | `{ing_s['p50_ms']}` | `{ing_s['p95_ms']}` | `{ing_s['max_ms']}` |",
-            f"| **`detection_lag_ms`** (`≤ 120.000 ms`) | `{det_s['count']:,}` | `{det_s['min_ms']}` | `{det_s['avg_ms']}` | `{det_s['p50_ms']}` | `{det_s['p95_ms']}` | `{det_s['max_ms']}` |",
-            "",
-            f"- *Ghi chú toàn bộ mẫu:* `ingestion_lag_ms` tất cả `{ingestion_lag['all']['count']:,}` mẫu (min `{ingestion_lag['all']['min_ms']}` ms, max `{ingestion_lag['all']['max_ms']}` ms); `detection_lag_ms` tất cả `{detection_lag['all']['count']:,}` mẫu (min `{detection_lag['all']['min_ms']}` ms, max `{detection_lag['all']['max_ms']}` ms).",
-            "",
-            "---",
-            "",
-            "## 4. Tốc độ Phản hồi Truy vấn Elasticsearch (Trung bình 5 lần chạy)",
-            "",
-            "| Truy vấn API lõi | Số lần chạy | Min (ms) | Avg (ms) | Max (ms) |",
-            "| :--- | ---: | ---: | ---: | ---: |",
-        ]
-    )
-    labels = {
-        "overview_aggs": "Overview Dashboard Aggs",
-        "network_8_aggs": "Network Analytics (8 Aggs + 60 docs)",
-        "events_paginated": "Security Events Paginated (20 docs)",
-        "alerts_list": "Security Alerts List (100 docs)",
-    }
-    for key, stats in query_benchmarks.items():
-        lines.append(
-            f"| **{labels.get(key, key)}** | `{stats['runs']}` | `{stats['min_ms']}` | `{stats['avg_ms']}` | `{stats['max_ms']}` |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "---",
-            "",
-            "## 5. Tài nguyên Hệ thống tại Thời điểm Đo",
-            "",
-            "| Máy chủ | CPU (%) | RAM sử dụng | JVM Heap (ES) | Disk sử dụng |",
-            "| :--- | ---: | ---: | ---: | ---: |",
-            f"| **`siem-server` (`.56.10`)** | `{siem_server_resources['cpu_percent']}%` | `{siem_server_resources['ram_used_gb']} / {siem_server_resources['ram_total_gb']} GB ({siem_server_resources['ram_percent']}%)` | `{siem_server_resources['jvm_heap_used_mb']} / {siem_server_resources['jvm_heap_max_mb']} MB ({siem_server_resources['jvm_heap_percent']}%)` | `{siem_server_resources['disk_used_gb']} / {siem_server_resources['disk_total_gb']} GB ({siem_server_resources['disk_percent']}%)` |",
-            f"| **`Windows Host` (`.56.1`)** | `{host_resources['cpu_percent']}%` (`{host_resources['cpu_cores']}` cores) | `{host_resources['ram_used_gb']} / {host_resources['ram_total_gb']} GB ({host_resources['ram_percent']}%)` | `N/A` | `{host_resources['disk_used_gb']} / {host_resources['disk_total_gb']} GB ({host_resources['disk_percent']}%)` |",
-            "",
-            "---",
-            "",
-            "## 6. Cách chạy lại phép đo",
-            "",
-            "```powershell",
-            "cd \"$HOME\\SIEM-Project\\backend\"",
-            ".\\.venv\\Scripts\\python.exe scripts\\collect_performance_metrics.py",
-            "```",
-            "",
-        ]
-    )
-
-    md_path = out_dir / "performance_report.md"
-    md_path.write_text("\n".join(lines), encoding="utf-8")
-    print(f"[OK] Da luu JSON: {json_path}")
-    print(f"[OK] Da sinh bao cao: {md_path}")
-    print(f"[SUMMARY] raw={raw_count}, norm={norm_count}, noise_delta={noise_filtered} ({noise_pct}%), alerts={alerts_count}")
+    print(f"[OK] Saved metrics JSON: {json_path}")
+    print(f"[COUNTS] raw={raw_count}, norm={norm_count}, noise_delta={noise_filtered} ({noise_pct}%), alerts={alerts_count}, rules={rules_count}")
+    print(f"[LAG] ingestion_avg={ing_s['avg_ms']}ms (p50={ing_s['p50_ms']}, p95={ing_s['p95_ms']}) | detection_avg={det_s['avg_ms']}ms")
+    print(f"[QUERY] overview={query_benchmarks['overview_aggs']['avg_ms']}ms | network={query_benchmarks['network_8_aggs']['avg_ms']}ms | events={query_benchmarks['events_paginated']['avg_ms']}ms | alerts={query_benchmarks['alerts_list']['avg_ms']}ms")
 
 
 if __name__ == "__main__":

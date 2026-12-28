@@ -114,12 +114,10 @@ SIEM-Project/
 │   │   │   ├── correlation_engine.py   # Threshold & Sequence A->B + Deduplication
 │   │   │   └── worker.py               # Background SIEM Worker (5s, search_after)
 │   │   └── main.py                     # FastAPI entrypoint & CORS
-│   ├── scripts/
-│   │   └── collect_performance_metrics.py  # Script đo Benchmark thật từ ES
 │   ├── tests/
 │   │   ├── test_parser_and_normalizer.py
 │   │   ├── test_detection_and_correlation.py
-│   │   └── test_week4_core.py
+│   │   └── test_api_and_services.py
 │   ├── .env.example
 │   └── requirements.txt
 ├── frontend/
@@ -136,6 +134,7 @@ SIEM-Project/
 │   │   └── suricata.rules              # 6 chữ ký NSM tùy chỉnh (SID 1000001-1000006)
 │   └── siem-server/docker-compose.yml
 ├── scripts/
+│   ├── benchmark_es.py                 # Script đo Benchmark thật từ Elasticsearch -> JSON
 │   └── run_lab_network_test.ps1        # Script kiểm thử Ping + 11 cổng TCP an toàn
 ├── docs/
 │   ├── data-quality/                   # Báo cáo kiểm định chất lượng dữ liệu gốc
@@ -143,8 +142,7 @@ SIEM-Project/
 │   │   ├── attack_scenarios.md         # Hồ sơ 5 kịch bản tấn công + Fault Tolerance
 │   │   ├── performance_report.md       # Báo cáo định lượng Benchmark thực tế
 │   │   └── benchmark_metrics_latest.json
-│   ├── Huong_Dan_Demo_Thay_Huong_Dan.md
-│   └── Ke_Hoach_Chi_Tiet_5_Tuan_va_Pipeline_SIEM.md
+│   └── Huong_Dan_Demo_Thay_Huong_Dan.md
 ├── start_siem.ps1                      # Khởi động 1 chạm (Backend + Frontend + Mở Web)
 ├── stop_siem.ps1                       # Dừng nhanh dịch vụ cổng 8000 / 5173
 └── README.md
@@ -169,10 +167,10 @@ cd "$HOME\SIEM-Project\backend"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
 # 2. Chạy đo đạc Benchmark thực tế (yêu cầu siem-server đang bật)
-.\.venv\Scripts\python.exe scripts\collect_performance_metrics.py
+cd "$HOME\SIEM-Project"
+.\backend\.venv\Scripts\python.exe scripts\benchmark_es.py
 
 # 3. Chạy kiểm thử trinh sát & quét 11 cổng trong Lab nội bộ
-cd "$HOME\SIEM-Project"
 .\scripts\run_lab_network_test.ps1 -TargetIp 192.168.56.20
 ```
 
