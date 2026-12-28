@@ -45,10 +45,24 @@ export const siemApi = {
       body: JSON.stringify({ status }),
     }),
   getRules: () => request('/rules'),
+  createRule: (payload) =>
+    request('/rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateRule: (ruleId, payload) =>
+    request(`/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   toggleRule: (ruleId, enabled) =>
     request(`/rules/${encodeURIComponent(ruleId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
+    }),
+  deleteRule: (ruleId) =>
+    request(`/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE',
     }),
   getNetworkAnalytics: () => request('/analytics/network'),
 };

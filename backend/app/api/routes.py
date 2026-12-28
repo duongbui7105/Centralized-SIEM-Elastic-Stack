@@ -1,60 +1,30 @@
+"""Các REST API endpoints đọc/ghi trực tiếp từ Tầng Lưu trữ Chuẩn hóa (siem-events-*, siem-alerts, siem-rules)."""
+
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from app.core.config import settings
 from app.services.es_service import es_service
-from app.siem.parser import parse_raw_document
+from app.services.index_init import initialize_siem_indices
+from app.services.event_service import (
+    format_stored_event,
+    get_event_detail_with_raw,
+    query_normalized_events,
+)
+from app.services.alert_service import list_alerts_from_es, update_alert_status_in_es
+from app.services.rule_service import (
+    create_rule_in_es,
+    delete_rule_in_es,
+    get_all_rules_with_counts,
+    set_rule_enabled,
+    update_rule_in_es,
+)
+from app.schemas.rule_schema import RuleUpsertPayload
+from app.siem.worker import siem_worker
 
 router = APIRouter(prefix="/api")
-
-# Bộ luật phát hiện ban đầu bám sát đúng log thật của network-lab (/var/log/auth.log & /var/log/syslog)
-DEFAULT_RULES: List[Dict[str, Any]] = [
-    {
-        "id": "RULE-001",
-        "name": "SSH Brute-Force / Multiple Failed Logins",
-        "description": "Phát hiện đăng nhập SSH thất bại (Failed password) trên /var/log/auth.log.",
-        "log_source": "/var/log/auth.log",
-        "condition": "process.name == 'sshd' AND message CONTAINS 'Failed password'",
-        "query_phrase": "Failed password",
-        "severity": "High",
-        "enabled": True,
-    },
-    {
-        "id": "RULE-002",
-        "name": "SSH Remote Login Accepted",
-        "description": "Ghi nhận phiên đăng nhập SSH thành công từ máy trạm quản trị hoặc mạng ngoài.",
-        "log_source": "/var/log/auth.log",
-        "condition": "process.name == 'sshd' AND message CONTAINS 'Accepted password'",
-        "query_phrase": "Accepted password",
-        "severity": "Low",
-        "enabled": True,
-    },
-    {
-        "id": "RULE-003",
-        "name": "Root Privilege Escalation via Sudo",
-        "description": "Phát hiện thực thi lệnh với quyền root thông qua sudo.",
-        "log_source": "/var/log/auth.log",
-        "condition": "process.name == 'sudo' AND message CONTAINS 'COMMAND='",
-        "query_phrase": "COMMAND=",
-        "severity": "Medium",
-        "enabled": True,
-    },
-    {
-        "id": "RULE-004",
-        "name": "Direct Password Change Detected",
-        "description": "Phát hiện sự kiện thay đổi mật khẩu tài khoản hệ thống (passwd).",
-        "log_source": "/var/log/auth.log",
-        "condition": "process.name == 'passwd' AND message CONTAINS 'password for'",
-        "query_phrase": "password for",
-        "severity": "Critical",
-        "enabled": True,
-    },
-]
-
-# Lưu trạng thái xử lý Alert và bật/tắt Rule (sẽ đồng bộ vào index siem-alerts-* / siem-rules ở Tuần 4)
-ALERT_STATUS_STORE: Dict[str, str] = {}
-RULE_ENABLED_STORE: Dict[str, bool] = {r["id"]: r["enabled"] for r in DEFAULT_RULES}
 
 
 class AlertStatusUpdate(BaseModel):
@@ -67,20 +37,34 @@ class RuleToggleUpdate(BaseModel):
 
 @router.get("/system/health")
 async def get_system_health() -> Dict[str, Any]:
-    """Kiểm tra trạng thái Elasticsearch, Collector (Filebeat) và tiến trình Backend."""
+    """Kiểm tra trạng thái Elasticsearch, Collector (Filebeat), Index chuẩn hóa và SIEM Worker."""
     try:
-        cluster = await es_service.request("GET", "/_cluster/health")
-        latest_res = await es_service.request(
-            "POST",
-            f"/{settings.ES_RAW_INDEX}/_search",
-            json_body={
-                "size": 1,
-                "sort": [{"@timestamp": "desc"}],
-                "track_total_hits": True,
-            },
+        cluster, latest_raw, norm_count_res, alerts_count_res = await asyncio.gather(
+            es_service.request("GET", "/_cluster/health"),
+            es_service.request(
+                "POST",
+                f"/{settings.ES_RAW_INDEX}/_search",
+                json_body={
+                    "size": 1,
+                    "sort": [{"@timestamp": "desc"}],
+                    "track_total_hits": True,
+                },
+                params={"ignore_unavailable": "true"},
+            ),
+            es_service.request(
+                "GET",
+                f"/{settings.ES_EVENTS_INDEX}/_count",
+                params={"ignore_unavailable": "true"},
+            ),
+            es_service.request(
+                "GET",
+                f"/{settings.ES_ALERTS_INDEX_NAME}/_count",
+                params={"ignore_unavailable": "true"},
+            ),
         )
-        hits = latest_res.get("hits", {}).get("hits", [])
-        total_docs = latest_res.get("hits", {}).get("total", {}).get("value", 0)
+
+        hits = latest_raw.get("hits", {}).get("hits", [])
+        total_raw_docs = latest_raw.get("hits", {}).get("total", {}).get("value", 0)
         latest_ts = hits[0]["_source"].get("@timestamp") if hits else None
         agent_info = hits[0]["_source"].get("agent", {}) if hits else {}
         host_info = hits[0]["_source"].get("host", {}) if hits else {}
@@ -95,7 +79,9 @@ async def get_system_health() -> Dict[str, Any]:
                 "cluster_status": cluster.get("status"),
                 "active_shards": cluster.get("active_shards"),
                 "unassigned_shards": cluster.get("unassigned_shards"),
-                "total_raw_documents": total_docs,
+                "total_raw_documents": total_raw_docs,
+                "total_normalized_events": norm_count_res.get("count", 0),
+                "total_persisted_alerts": alerts_count_res.get("count", 0),
             },
             "collector": {
                 "type": agent_info.get("type", "filebeat"),
@@ -106,8 +92,9 @@ async def get_system_health() -> Dict[str, Any]:
                 "last_event_ingested_at": latest_ts,
             },
             "backend": {
-                "service": "FastAPI SIEM Backend",
+                "service": "FastAPI SIEM Backend + Background Worker",
                 "status": "running",
+                "worker": siem_worker.get_status(),
             },
         }
     except HTTPException as exc:
@@ -119,65 +106,105 @@ async def get_system_health() -> Dict[str, Any]:
                 "url": settings.ES_URL,
                 "error": exc.detail,
             },
-            "backend": {"service": "FastAPI SIEM Backend", "status": "running"},
+            "backend": {"service": "FastAPI SIEM Backend + Background Worker", "status": "running"},
         }
 
 
 @router.get("/dashboard/overview")
 async def get_dashboard_overview(
-    exclude_filebeat_noise: bool = Query(True, description="Ẩn log tự sinh của filebeat monitoring")
+    exclude_filebeat_noise: bool = Query(True, description="Đã tự động lọc nhiễu ở tầng Worker")
 ) -> Dict[str, Any]:
-    """Lấy số liệu tổng quan từ dữ liệu thực tế trong Elasticsearch."""
-    must_not: List[Dict[str, Any]] = []
-    if exclude_filebeat_noise:
-        must_not.append({"match_phrase": {"message": "filebeat["}})
-
-    body: Dict[str, Any] = {
+    """Lấy số liệu tổng quan trực tiếp từ các Index chuẩn hóa siem-events-* và siem-alerts."""
+    events_body: Dict[str, Any] = {
         "size": 8,
         "track_total_hits": True,
-        "sort": [{"@timestamp": "desc"}],
-        "query": {"bool": {"must_not": must_not}} if must_not else {"match_all": {}},
+        "sort": [{"timestamp": {"order": "desc"}}],
+        "query": {"match_all": {}},
         "aggs": {
-            "by_log_file": {"terms": {"field": "log.file.path", "size": 10}},
-            "by_host": {"terms": {"field": "host.name", "size": 10}},
+            "by_log_file": {"terms": {"field": "log_file", "size": 10}},
+            "by_host": {"terms": {"field": "host_name", "size": 10}},
             "events_over_time": {
                 "date_histogram": {
-                    "field": "@timestamp",
+                    "field": "timestamp",
                     "fixed_interval": "1h",
-                    "min_doc_count": 0,
+                    "min_doc_count": 1,
                 }
             },
-            "ssh_accepted": {"filter": {"match_phrase": {"message": "Accepted password"}}},
-            "ssh_failed": {"filter": {"match_phrase": {"message": "Failed password"}}},
-            "sudo_events": {"filter": {"match_phrase": {"message": "COMMAND="}}},
-            "passwd_events": {"filter": {"match_phrase": {"message": "password for"}}},
+            "ssh_accepted": {
+                "filter": {
+                    "bool": {
+                        "filter": [
+                            {"term": {"event_action": "ssh_login"}},
+                            {"term": {"event_outcome": "success"}},
+                        ]
+                    }
+                }
+            },
+            "ssh_failed": {
+                "filter": {
+                    "bool": {
+                        "filter": [
+                            {"term": {"process_name": "sshd"}},
+                            {"term": {"event_outcome": "failure"}},
+                        ]
+                    }
+                }
+            },
+            "sudo_events": {
+                "filter": {
+                    "terms": {
+                        "event_action": ["sudo_command", "sudo_sensitive_access"],
+                    }
+                }
+            },
         },
     }
 
-    res = await es_service.request("POST", f"/{settings.ES_RAW_INDEX}/_search", json_body=body)
-    aggs = res.get("aggregations", {})
-    total_events = res.get("hits", {}).get("total", {}).get("value", 0)
-    recent_events = [parse_raw_document(h) for h in res.get("hits", {}).get("hits", [])]
+    events_res, alerts_res = await asyncio.gather(
+        es_service.request(
+            "POST",
+            f"/{settings.ES_EVENTS_INDEX}/_search",
+            json_body=events_body,
+            params={"ignore_unavailable": "true"},
+        ),
+        es_service.request(
+            "POST",
+            f"/{settings.ES_ALERTS_INDEX_NAME}/_search",
+            json_body={
+                "size": 0,
+                "track_total_hits": True,
+                "aggs": {
+                    "by_severity": {"terms": {"field": "severity", "size": 10}},
+                },
+            },
+            params={"ignore_unavailable": "true"},
+        ),
+    )
 
-    c_critical = aggs.get("passwd_events", {}).get("doc_count", 0)
-    c_high = aggs.get("ssh_failed", {}).get("doc_count", 0)
-    c_medium = aggs.get("sudo_events", {}).get("doc_count", 0)
-    c_low = aggs.get("ssh_accepted", {}).get("doc_count", 0)
+    aggs = events_res.get("aggregations", {})
+    total_events = events_res.get("hits", {}).get("total", {}).get("value", 0)
+    recent_events = [format_stored_event(h) for h in events_res.get("hits", {}).get("hits", [])]
+
+    total_alerts = alerts_res.get("hits", {}).get("total", {}).get("value", 0)
+    sev_buckets = {
+        b["key"]: b["doc_count"]
+        for b in alerts_res.get("aggregations", {}).get("by_severity", {}).get("buckets", [])
+    }
 
     return {
         "total_events": total_events,
         "exclude_filebeat_noise": exclude_filebeat_noise,
         "security_highlights": {
-            "ssh_accepted_count": c_low,
-            "ssh_failed_count": c_high,
-            "sudo_usage_count": c_medium,
-            "active_alerts_count": c_critical + c_high + c_medium + c_low,
+            "ssh_accepted_count": aggs.get("ssh_accepted", {}).get("doc_count", 0),
+            "ssh_failed_count": aggs.get("ssh_failed", {}).get("doc_count", 0),
+            "sudo_usage_count": aggs.get("sudo_events", {}).get("doc_count", 0),
+            "active_alerts_count": total_alerts,
         },
         "alerts_by_severity": {
-            "Critical": c_critical,
-            "High": c_high,
-            "Medium": c_medium,
-            "Low": c_low,
+            "Critical": sev_buckets.get("Critical", 0),
+            "High": sev_buckets.get("High", 0),
+            "Medium": sev_buckets.get("Medium", 0),
+            "Low": sev_buckets.get("Low", 0),
         },
         "by_log_file": aggs.get("by_log_file", {}).get("buckets", []),
         "by_host": aggs.get("by_host", {}).get("buckets", []),
@@ -193,63 +220,25 @@ async def get_dashboard_overview(
 async def list_events(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    q: Optional[str] = Query(None, description="Từ khóa tìm kiếm trong message"),
-    log_file: Optional[str] = Query(None, description="Lọc theo đường dẫn file log"),
-    host: Optional[str] = Query(None, description="Lọc theo host.name"),
-    exclude_filebeat_noise: bool = Query(True, description="Ẩn log tự sinh của filebeat"),
+    q: Optional[str] = Query(None, description="Từ khóa tìm kiếm trên sự kiện chuẩn hóa"),
+    log_file: Optional[str] = Query(None, description="Lọc theo đường dẫn file log nguồn"),
+    host: Optional[str] = Query(None, description="Lọc theo host_name"),
+    exclude_filebeat_noise: bool = Query(True, description="Nhiễu Filebeat đã được loại bỏ từ tầng Worker"),
 ) -> Dict[str, Any]:
-    """Truy vấn danh sách Security Events có phân trang, tìm kiếm và chuẩn hóa trường hiển thị."""
-    must: List[Dict[str, Any]] = []
-    filter_clauses: List[Dict[str, Any]] = []
-    must_not: List[Dict[str, Any]] = []
-
-    if q and q.strip():
-        must.append({"match_phrase": {"message": q.strip()}})
-    if log_file and log_file.strip():
-        filter_clauses.append({"term": {"log.file.path": log_file.strip()}})
-    if host and host.strip():
-        filter_clauses.append({"term": {"host.name": host.strip()}})
-    if exclude_filebeat_noise:
-        must_not.append({"match_phrase": {"message": "filebeat["}})
-
-    body: Dict[str, Any] = {
-        "from": (page - 1) * page_size,
-        "size": page_size,
-        "track_total_hits": True,
-        "sort": [{"@timestamp": "desc"}],
-        "query": {
-            "bool": {
-                "must": must,
-                "filter": filter_clauses,
-                "must_not": must_not,
-            }
-        },
-    }
-
-    res = await es_service.request("POST", f"/{settings.ES_RAW_INDEX}/_search", json_body=body)
-    total = res.get("hits", {}).get("total", {}).get("value", 0)
-    items = [parse_raw_document(h) for h in res.get("hits", {}).get("hits", [])]
-
-    return {
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "items": items,
-    }
+    """Truy vấn phân trang & lọc trực tiếp trên index chuẩn hóa siem-events-*."""
+    return await query_normalized_events(
+        page=page,
+        page_size=page_size,
+        q=q,
+        log_file=log_file,
+        host=host,
+    )
 
 
 @router.get("/events/{event_id}")
 async def get_event_detail(event_id: str) -> Dict[str, Any]:
-    """Lấy chi tiết 1 event theo ID."""
-    res = await es_service.request(
-        "POST",
-        f"/{settings.ES_RAW_INDEX}/_search",
-        json_body={"size": 1, "query": {"ids": {"values": [event_id]}}},
-    )
-    hits = res.get("hits", {}).get("hits", [])
-    if not hits:
-        raise HTTPException(status_code=404, detail=f"Không tìm thấy event với ID: {event_id}")
-    return parse_raw_document(hits[0])
+    """Lấy chi tiết sự kiện từ siem-events-* kèm bản ghi Raw JSON gốc đối chiếu từ filebeat-*."""
+    return await get_event_detail_with_raw(event_id)
 
 
 @router.get("/alerts")
@@ -257,148 +246,200 @@ async def list_alerts(
     severity: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
 ) -> Dict[str, Any]:
-    """Đánh giá các Detection Rules đang bật trên dữ liệu log thật để trả về danh sách Security Alerts."""
-    active_rules = [r for r in DEFAULT_RULES if RULE_ENABLED_STORE.get(r["id"], True)]
-    if not active_rules:
-        return {"total": 0, "items": []}
-
-    should_clauses = [{"match_phrase": {"message": r["query_phrase"]}} for r in active_rules]
-    body = {
-        "size": 100,
-        "sort": [{"@timestamp": "desc"}],
-        "query": {"bool": {"should": should_clauses, "minimum_should_match": 1}},
-    }
-    res = await es_service.request("POST", f"/{settings.ES_RAW_INDEX}/_search", json_body=body)
-    hits = res.get("hits", {}).get("hits", [])
-
-    alerts: List[Dict[str, Any]] = []
-    for h in hits:
-        parsed = parse_raw_document(h)
-        raw_msg = parsed["raw_message"]
-        matched_rule = next((r for r in active_rules if r["query_phrase"] in raw_msg), None)
-        if not matched_rule:
-            continue
-
-        alert_id = f"ALT-{parsed['id']}"
-        cur_status = ALERT_STATUS_STORE.get(alert_id, "New")
-
-        if severity and matched_rule["severity"] != severity:
-            continue
-        if status and cur_status != status:
-            continue
-
-        alerts.append(
-            {
-                "id": alert_id,
-                "event_id": parsed["id"],
-                "timestamp": parsed["timestamp"],
-                "ingested_at": parsed["ingested_at"],
-                "rule_id": matched_rule["id"],
-                "rule_name": matched_rule["name"],
-                "severity": matched_rule["severity"],
-                "status": cur_status,
-                "reason": matched_rule["description"],
-                "host_name": parsed["host_name"],
-                "user_name": parsed["user_name"],
-                "source_ip": parsed["source_ip"],
-                "process_name": parsed["process_name"],
-                "message_content": parsed["message_content"],
-                "related_event": parsed,
-            }
-        )
-
-    return {"total": len(alerts), "items": alerts}
+    """Truy vấn danh sách Security Alerts đã lưu bền vững trong siem-alerts."""
+    return await list_alerts_from_es(severity=severity, status=status)
 
 
 @router.patch("/alerts/{alert_id}/status")
 async def update_alert_status(alert_id: str, payload: AlertStatusUpdate) -> Dict[str, Any]:
-    """Cập nhật trạng thái của Alert (New, Investigating, Resolved, False Positive)."""
-    allowed = {"New", "Investigating", "Resolved", "False Positive"}
-    if payload.status not in allowed:
-        raise HTTPException(status_code=400, detail=f"Trạng thái không hợp lệ. Chỉ chấp nhận: {allowed}")
-    ALERT_STATUS_STORE[alert_id] = payload.status
-    return {"id": alert_id, "status": payload.status, "updated": True}
+    """Cập nhật bền vững trạng thái Alert (New, Investigating, Resolved, False Positive) vào siem-alerts."""
+    return await update_alert_status_in_es(alert_id=alert_id, new_status=payload.status)
 
 
 @router.get("/rules")
 async def list_rules() -> Dict[str, Any]:
-    """Liệt kê danh sách Detection Rules kèm số lượng bản ghi khớp thực tế trong Elasticsearch."""
-    aggs_query = {
-        r["id"]: {"filter": {"match_phrase": {"message": r["query_phrase"]}}}
-        for r in DEFAULT_RULES
-    }
-    res = await es_service.request(
-        "POST",
-        f"/{settings.ES_RAW_INDEX}/_search",
-        json_body={"size": 0, "aggs": aggs_query},
-    )
-    aggs = res.get("aggregations", {})
-
-    items = []
-    for r in DEFAULT_RULES:
-        items.append(
-            {
-                **r,
-                "enabled": RULE_ENABLED_STORE.get(r["id"], True),
-                "matched_alerts_count": aggs.get(r["id"], {}).get("doc_count", 0),
-            }
-        )
+    """Liệt kê danh sách Detection Rules từ siem-rules kèm số lượng Alerts đã sinh ra."""
+    items = await get_all_rules_with_counts()
     return {"total": len(items), "items": items}
+
+
+@router.post("/rules")
+async def create_rule(payload: RuleUpsertPayload) -> Dict[str, Any]:
+    """Tạo mới một Detection / Correlation Rule trực tiếp từ Website."""
+    return await create_rule_in_es(payload.model_dump())
+
+
+@router.put("/rules/{rule_id}")
+async def update_rule(rule_id: str, payload: RuleUpsertPayload) -> Dict[str, Any]:
+    """Cập nhật ngưỡng, cửa sổ thời gian, mức độ hoặc điều kiện của Rule hiện có."""
+    return await update_rule_in_es(rule_id=rule_id, payload=payload.model_dump())
 
 
 @router.patch("/rules/{rule_id}")
 async def toggle_rule(rule_id: str, payload: RuleToggleUpdate) -> Dict[str, Any]:
-    """Bật/tắt một Detection Rule."""
-    if rule_id not in RULE_ENABLED_STORE:
-        raise HTTPException(status_code=404, detail=f"Không tìm thấy Rule: {rule_id}")
-    RULE_ENABLED_STORE[rule_id] = payload.enabled
-    return {"id": rule_id, "enabled": payload.enabled}
+    """Bật/tắt bền vững một Detection Rule trong index siem-rules."""
+    return await set_rule_enabled(rule_id=rule_id, enabled=payload.enabled)
+
+
+@router.delete("/rules/{rule_id}")
+async def delete_rule(rule_id: str) -> Dict[str, Any]:
+    """Xóa một Custom Detection Rule khỏi hệ thống."""
+    return await delete_rule_in_es(rule_id=rule_id)
+
+
+COMMON_PORT_SERVICES: Dict[int, str] = {
+    22: "SSH",
+    80: "HTTP",
+    81: "HTTP-Alt",
+    443: "HTTPS",
+    3306: "MySQL",
+    3389: "RDP",
+    5432: "PostgreSQL",
+    6379: "Redis",
+    8000: "Web-API",
+    8080: "HTTP-Proxy",
+    8443: "HTTPS-Alt",
+    9000: "App-Port",
+    9200: "Elasticsearch",
+}
 
 
 @router.get("/analytics/network")
 async def get_network_analytics() -> Dict[str, Any]:
-    """Phân tích các kết nối mạng thực tế trích xuất từ log SSH/Auth và Host IP."""
-    body = {
-        "size": 200,
-        "sort": [{"@timestamp": "desc"}],
-        "query": {"match": {"message": "sshd"}},
-    }
-    res = await es_service.request("POST", f"/{settings.ES_RAW_INDEX}/_search", json_body=body)
-    hits = res.get("hits", {}).get("hits", [])
-
-    src_ip_counts: Dict[str, int] = {}
-    user_counts: Dict[str, int] = {}
-    action_counts: Dict[str, int] = {}
-    connections: List[Dict[str, Any]] = []
-
-    for h in hits:
-        p = parse_raw_document(h)
-        if p["source_ip"]:
-            src_ip_counts[p["source_ip"]] = src_ip_counts.get(p["source_ip"], 0) + 1
-            connections.append(
-                {
-                    "id": p["id"],
-                    "timestamp": p["timestamp"],
-                    "source_ip": p["source_ip"],
-                    "source_port": p["source_port"],
-                    "dest_host": p["host_name"],
-                    "dest_ip": p["host_ip"],
-                    "dest_port": 22,
-                    "protocol": "SSH / TCP",
-                    "user": p["user_name"],
-                    "outcome": p["event_outcome"],
+    """Thống kê hoạt động mạng đa nguồn (SSH, UFW Firewall, Suricata IDS) trên kiểu ip/keyword/integer của siem-events-*."""
+    body: Dict[str, Any] = {
+        "size": 60,
+        "track_total_hits": True,
+        "sort": [{"timestamp": {"order": "desc"}}],
+        "query": {
+            "bool": {
+                "should": [
+                    {"terms": {"log_group": ["ufw", "suricata"]}},
+                    {"exists": {"field": "source_ip"}},
+                ],
+                "minimum_should_match": 1,
+            }
+        },
+        "aggs": {
+            "by_log_group": {"terms": {"field": "log_group", "size": 10}},
+            "firewall_actions": {"terms": {"field": "firewall_action", "size": 10}},
+            "protocols": {"terms": {"field": "network_protocol", "size": 10}},
+            "top_source_ips": {"terms": {"field": "source_ip", "size": 12}},
+            "top_dest_ports": {"terms": {"field": "dest_port", "size": 12}},
+            "suricata_alerts": {
+                "filter": {"term": {"event_action": "suricata_alert"}},
+                "aggs": {"signatures": {"terms": {"field": "ids_signature", "size": 10}}},
+            },
+            "ssh_accepted": {
+                "filter": {
+                    "bool": {
+                        "filter": [
+                            {"term": {"event_action": "ssh_login"}},
+                            {"term": {"event_outcome": "success"}},
+                        ]
+                    }
                 }
-            )
-        if p["user_name"]:
-            user_counts[p["user_name"]] = user_counts.get(p["user_name"], 0) + 1
-        if p["event_action"]:
-            action_counts[p["event_action"]] = action_counts.get(p["event_action"], 0) + 1
+            },
+            "top_users": {"terms": {"field": "user_name", "size": 10}},
+        },
+    }
+    res = await es_service.request(
+        "POST",
+        f"/{settings.ES_EVENTS_INDEX}/_search",
+        json_body=body,
+        params={"ignore_unavailable": "true"},
+    )
+    aggs = res.get("aggregations", {})
+    hits = res.get("hits", {}).get("hits", [])
+    total = res.get("hits", {}).get("total", {}).get("value", 0)
+
+    fw_buckets = {
+        b["key"]: b["doc_count"]
+        for b in aggs.get("firewall_actions", {}).get("buckets", [])
+    }
+    ufw_blocked_count = fw_buckets.get("BLOCK", 0)
+    ufw_allowed_count = fw_buckets.get("ALLOW", 0) + aggs.get("ssh_accepted", {}).get("doc_count", 0)
+    suricata_alerts_obj = aggs.get("suricata_alerts", {})
+    suricata_alerts_count = suricata_alerts_obj.get("doc_count", 0)
+
+    connections: List[Dict[str, Any]] = []
+    for h in hits:
+        p = format_stored_event(h)
+        connections.append(
+            {
+                "id": p["id"],
+                "timestamp": p.get("timestamp"),
+                "log_group": p.get("log_group") or "other",
+                "source_ip": p.get("source_ip"),
+                "source_port": p.get("source_port"),
+                "dest_host": p.get("host_name"),
+                "dest_ip": p.get("dest_ip") or p.get("host_ip"),
+                "dest_port": p.get("dest_port"),
+                "protocol": p.get("network_protocol") or "-",
+                "firewall_action": p.get("firewall_action"),
+                "ids_signature": p.get("ids_signature"),
+                "ids_signature_id": p.get("ids_signature_id"),
+                "event_action": p.get("event_action"),
+                "user": p.get("user_name"),
+                "outcome": p.get("event_outcome"),
+            }
+        )
 
     return {
-        "total_ssh_events": len(hits),
-        "top_source_ips": [{"ip": k, "count": v} for k, v in sorted(src_ip_counts.items(), key=lambda x: -x[1])],
-        "top_users": [{"user": k, "count": v} for k, v in sorted(user_counts.items(), key=lambda x: -x[1])],
-        "event_actions": [{"action": k, "count": v} for k, v in sorted(action_counts.items(), key=lambda x: -x[1])],
-        "recent_connections": connections[:50],
-        "note": "Hiện tại nguồn log là /var/log/auth.log và /var/log/syslog nên thông tin IP nguồn/cổng được trích xuất từ các phiên kết nối SSH thật. Để mở rộng thêm giao thức mạng khác, có thể bật thêm UFW firewall log ở giai đoạn sau.",
+        "total_network_events": total,
+        "total_ssh_events": total,
+        "ufw_blocked_count": ufw_blocked_count,
+        "ufw_allowed_count": ufw_allowed_count,
+        "suricata_alerts_count": suricata_alerts_count,
+        "by_log_group": [
+            {"group": b["key"], "count": b["doc_count"]}
+            for b in aggs.get("by_log_group", {}).get("buckets", [])
+        ],
+        "protocols": [
+            {"protocol": b["key"], "count": b["doc_count"]}
+            for b in aggs.get("protocols", {}).get("buckets", [])
+        ],
+        "top_dest_ports": [
+            {
+                "port": int(b["key"]),
+                "service": COMMON_PORT_SERVICES.get(int(b["key"]), "Other"),
+                "count": b["doc_count"],
+            }
+            for b in aggs.get("top_dest_ports", {}).get("buckets", [])
+        ],
+        "top_source_ips": [
+            {"ip": b["key"], "count": b["doc_count"]}
+            for b in aggs.get("top_source_ips", {}).get("buckets", [])
+        ],
+        "suricata_signatures": [
+            {"signature": b["key"], "count": b["doc_count"]}
+            for b in suricata_alerts_obj.get("signatures", {}).get("buckets", [])
+        ],
+        "top_users": [
+            {"user": b["key"], "count": b["doc_count"]}
+            for b in aggs.get("top_users", {}).get("buckets", [])
+        ],
+        "recent_connections": connections,
+        "note": "Thống kê trực tiếp từ 3 nguồn dữ liệu thực tế đã chuẩn hóa ECS trong siem-events-*: SSH Auth (/var/log/auth.log), UFW Firewall (/var/log/ufw.log) và Suricata Network IDS (/var/log/suricata/eve.json).",
+    }
+
+
+@router.post("/system/bootstrap")
+async def bootstrap_siem_storage() -> Dict[str, Any]:
+    """Kích hoạt kiểm tra & khởi tạo an toàn 4 nhóm Index chuyên biệt của SIEM."""
+    return await initialize_siem_indices()
+
+
+@router.get("/system/worker")
+async def get_worker_status() -> Dict[str, Any]:
+    """Kiểm tra trạng thái tiến trình nền Background SIEM Worker và tiến độ chuẩn hóa."""
+    checkpoint_res = {}
+    try:
+        res = await es_service.request("GET", f"/{settings.ES_STATE_INDEX}/_doc/ingestion_worker")
+        checkpoint_res = res.get("_source", {})
+    except Exception:
+        pass
+    return {
+        "worker": siem_worker.get_status(),
+        "persisted_checkpoint": checkpoint_res,
     }

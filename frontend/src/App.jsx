@@ -20,6 +20,8 @@ import {
   Typography,
   Alert,
   Descriptions,
+  Timeline,
+  Popconfirm,
   message,
   theme,
 } from 'antd';
@@ -32,8 +34,12 @@ import {
   CloudServerOutlined,
   ReloadOutlined,
   EyeOutlined,
+  PlusOutlined,
+  EditOutlined,
+  DeleteOutlined,
 } from '@ant-design/icons';
 import { siemApi } from './services/api';
+import RuleModal from './components/RuleModal';
 
 const { Header, Sider, Content } = Layout;
 const { Title, Text } = Typography;
@@ -52,6 +58,12 @@ const STATUS_COLORS = {
   'False Positive': 'default',
 };
 
+const RULE_TYPE_COLORS = {
+  single: 'blue',
+  threshold: 'orange',
+  sequence: 'purple',
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('overview');
   const [health, setHealth] = useState(null);
@@ -62,6 +74,10 @@ export default function App() {
   const [alertsData, setAlertsData] = useState({ total: 0, items: [] });
   const [alertFilter, setAlertFilter] = useState({ severity: '', status: '' });
   const [rulesData, setRulesData] = useState([]);
+  const [ruleModalOpen, setRuleModalOpen] = useState(false);
+  const [editingRule, setEditingRule] = useState(null);
+  const [ruleSubmitting, setRuleSubmitting] = useState(false);
+  const [selectedAlertTimeline, setSelectedAlertTimeline] = useState(null);
   const [networkData, setNetworkData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState(null);
@@ -107,6 +123,7 @@ export default function App() {
 
   const loadAlerts = useCallback(async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
       const res = await siemApi.getAlerts(alertFilter);
       setAlertsData(res);
@@ -119,6 +136,7 @@ export default function App() {
 
   const loadRules = useCallback(async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
       const res = await siemApi.getRules();
       setRulesData(res.items || []);
@@ -131,6 +149,7 @@ export default function App() {
 
   const loadNetwork = useCallback(async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
       const res = await siemApi.getNetworkAnalytics();
       setNetworkData(res);
@@ -173,6 +192,54 @@ export default function App() {
     }
   };
 
+  const handleRuleSubmit = async (payload) => {
+    setRuleSubmitting(true);
+    try {
+      if (editingRule) {
+        await siemApi.updateRule(editingRule.id, payload);
+        message.success(`Đã cập nhật luật ${editingRule.id}`);
+      } else {
+        const created = await siemApi.createRule(payload);
+        message.success(`Đã tạo luật mới: ${created.id}`);
+      }
+      setRuleModalOpen(false);
+      setEditingRule(null);
+      loadRules();
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setRuleSubmitting(false);
+    }
+  };
+
+  const handleRuleDelete = async (ruleId) => {
+    try {
+      await siemApi.deleteRule(ruleId);
+      message.success(`Đã xóa luật ${ruleId}`);
+      loadRules();
+    } catch (err) {
+      message.error(err.message);
+    }
+  };
+
+  const openEventDetail = async (eventId, fallbackEvent = null, timeline = null) => {
+    setSelectedAlertTimeline(timeline);
+    if (!eventId) {
+      if (fallbackEvent) setSelectedEvent(fallbackEvent);
+      return;
+    }
+    try {
+      const detail = await siemApi.getEventDetail(eventId);
+      setSelectedEvent(detail);
+    } catch (err) {
+      if (fallbackEvent) {
+        setSelectedEvent(fallbackEvent);
+      } else {
+        message.error(err.message);
+      }
+    }
+  };
+
   const eventColumns = [
     {
       title: 'Thời gian sự kiện (UTC)',
@@ -198,7 +265,11 @@ export default function App() {
       dataIndex: 'log_group',
       key: 'log_group',
       width: 100,
-      render: (v) => <Tag color={v === 'auth' ? 'gold' : 'geekblue'}>{v.toUpperCase()}</Tag>,
+      render: (v) => {
+        const color =
+          v === 'ufw' ? 'volcano' : v === 'suricata' ? 'magenta' : v === 'auth' ? 'gold' : 'geekblue';
+        return <Tag color={color}>{(v || 'other').toUpperCase()}</Tag>;
+      },
     },
     {
       title: 'Tiến trình',
@@ -210,11 +281,17 @@ export default function App() {
     {
       title: 'User / IP Nguồn',
       key: 'actor',
-      width: 160,
+      width: 190,
       render: (_, r) => (
         <div>
           {r.user_name && <Tag color="green">user: {r.user_name}</Tag>}
           {r.source_ip && <Tag color="volcano">src: {r.source_ip}</Tag>}
+          {r.log_group === 'ufw' && r.dest_port && (
+            <Tag color="blue">{`${r.firewall_action || ''} -> :${r.dest_port}/${r.network_protocol || ''}`}</Tag>
+          )}
+          {r.log_group === 'suricata' && r.ids_signature_id && (
+            <Tag color="magenta">{`SID:${r.ids_signature_id}`}</Tag>
+          )}
           {!r.user_name && !r.source_ip && <Text type="secondary">-</Text>}
         </div>
       ),
@@ -230,7 +307,7 @@ export default function App() {
       key: 'action',
       width: 95,
       render: (_, r) => (
-        <Button size="small" icon={<EyeOutlined />} onClick={() => setSelectedEvent(r)}>
+        <Button size="small" icon={<EyeOutlined />} onClick={() => openEventDetail(r.id, r)}>
           JSON
         </Button>
       ),
@@ -317,6 +394,8 @@ export default function App() {
               <Alert
                 type="error"
                 showIcon
+                closable
+                onClose={() => setErrorMsg(null)}
                 style={{ marginBottom: 16 }}
                 message="Lỗi kết nối Backend / Elasticsearch"
                 description={errorMsg}
@@ -411,7 +490,7 @@ export default function App() {
             )}
 
             {activeTab === 'events' && (
-              <Card title="Khám phá & Tìm kiếm Security Events (Dữ liệu thật từ filebeat-*)">
+              <Card title="Khám phá & Tìm kiếm Security Events (Dữ liệu chuẩn hóa ECS từ siem-events-*)">
                 <Space wrap style={{ marginBottom: 16 }}>
                   <Input.Search
                     placeholder="Tìm kiếm trong message (vd: sshd, sudo, root, Accepted)..."
@@ -422,13 +501,15 @@ export default function App() {
                     onSearch={() => loadEvents(1, eventsData.pageSize)}
                   />
                   <Select
-                    style={{ width: 220 }}
+                    style={{ width: 275 }}
                     value={eventFilter.logFile}
                     onChange={(v) => setEventFilter({ ...eventFilter, logFile: v })}
                     options={[
                       { value: '', label: 'Tất cả nguồn log' },
                       { value: '/var/log/auth.log', label: 'Auth Log (/var/log/auth.log)' },
                       { value: '/var/log/syslog', label: 'System Log (/var/log/syslog)' },
+                      { value: '/var/log/ufw.log', label: 'UFW Firewall (/var/log/ufw.log)' },
+                      { value: '/var/log/suricata/eve.json', label: 'Suricata IDS (/var/log/suricata/eve.json)' },
                     ]}
                   />
                   <Space>
@@ -510,7 +591,24 @@ export default function App() {
                       width: 100,
                       render: (v) => <Tag color={SEVERITY_COLORS[v]}>{v}</Tag>,
                     },
-                    { title: 'Tên Luật phát hiện', dataIndex: 'rule_name', width: 230 },
+                    {
+                      title: 'Tên Luật phát hiện',
+                      dataIndex: 'rule_name',
+                      width: 260,
+                      render: (v, r) => (
+                        <div>
+                          <div>{v}</div>
+                          <Space size={4} style={{ marginTop: 4 }}>
+                            <Tag color={RULE_TYPE_COLORS[r.rule_type] || 'blue'}>
+                              {(r.rule_type || 'single').toUpperCase()}
+                            </Tag>
+                            {r.matched_count > 1 && (
+                              <Tag color="gold">Gộp {r.matched_count} events</Tag>
+                            )}
+                          </Space>
+                        </div>
+                      ),
+                    },
                     {
                       title: 'User / IP Nguồn',
                       width: 160,
@@ -542,11 +640,15 @@ export default function App() {
                       ),
                     },
                     {
-                      title: 'Event gốc',
-                      width: 90,
+                      title: 'Chi tiết',
+                      width: 100,
                       render: (_, r) => (
-                        <Button size="small" onClick={() => setSelectedEvent(r.related_event)}>
-                          Xem
+                        <Button
+                          size="small"
+                          disabled={!r.event_id && !r.related_event}
+                          onClick={() => openEventDetail(r.event_id, r.related_event, r.timeline)}
+                        >
+                          {r.matched_count > 1 ? 'Timeline' : 'Xem'}
                         </Button>
                       ),
                     },
@@ -557,53 +659,186 @@ export default function App() {
 
             {activeTab === 'network' && networkData && (
               <Space direction="vertical" size="large" style={{ width: '100%' }}>
-                <Alert type="info" showIcon message="Nguồn dữ liệu phân tích mạng" description={networkData.note} />
+                <Alert type="info" showIcon message="Nguồn dữ liệu phân tích an ninh mạng (NSM)" description={networkData.note} />
                 <Row gutter={16}>
-                  <Col span={12}>
-                    <Card title="Top IP Nguồn kết nối SSH tới network-lab">
+                  <Col span={6}>
+                    <Card>
+                      <Statistic
+                        title="Tổng Sự kiện An ninh Mạng"
+                        value={networkData.total_network_events || 0}
+                        valueStyle={{ color: '#60a5fa' }}
+                      />
+                    </Card>
+                  </Col>
+                  <Col span={6}>
+                    <Card>
+                      <Statistic
+                        title="Kết nối bị UFW Chặn (BLOCK)"
+                        value={networkData.ufw_blocked_count || 0}
+                        valueStyle={{ color: '#f87171' }}
+                      />
+                    </Card>
+                  </Col>
+                  <Col span={6}>
+                    <Card>
+                      <Statistic
+                        title="Kết nối Hợp lệ (ALLOW / SSH)"
+                        value={networkData.ufw_allowed_count || 0}
+                        valueStyle={{ color: '#34d399' }}
+                      />
+                    </Card>
+                  </Col>
+                  <Col span={6}>
+                    <Card>
+                      <Statistic
+                        title="Cảnh báo Xâm nhập Suricata IDS"
+                        value={networkData.suricata_alerts_count || 0}
+                        valueStyle={{ color: '#e879f9' }}
+                      />
+                    </Card>
+                  </Col>
+                </Row>
+
+                <Row gutter={16}>
+                  <Col span={8}>
+                    <Card title="Top Cổng Đích Bị Rà Quét / Truy Cập (Dest Ports)">
                       <Table
-                        rowKey="ip"
+                        rowKey="port"
                         size="small"
                         pagination={false}
-                        dataSource={networkData.top_source_ips}
+                        dataSource={networkData.top_dest_ports || []}
                         columns={[
-                          { title: 'Địa chỉ Source IP', dataIndex: 'ip', render: (v) => <Tag color="volcano">{v}</Tag> },
-                          { title: 'Số sự kiện kết nối', dataIndex: 'count' },
+                          { title: 'Port', dataIndex: 'port', render: (v) => <Tag color="blue">{v}</Tag> },
+                          { title: 'Dịch vụ', dataIndex: 'service', render: (v) => <Tag color="cyan">{v}</Tag> },
+                          { title: 'Số lượt', dataIndex: 'count' },
                         ]}
                       />
                     </Card>
                   </Col>
-                  <Col span={12}>
-                    <Card title="Top Tài khoản tham gia phiên mạng (SSH)">
+                  <Col span={8}>
+                    <Card title="Phân bố Giao thức Mạng (Protocols)">
                       <Table
-                        rowKey="user"
+                        rowKey="protocol"
                         size="small"
                         pagination={false}
-                        dataSource={networkData.top_users}
+                        dataSource={networkData.protocols || []}
                         columns={[
-                          { title: 'Tài khoản (User)', dataIndex: 'user', render: (v) => <Tag color="green">{v}</Tag> },
-                          { title: 'Số phiên', dataIndex: 'count' },
+                          { title: 'Giao thức', dataIndex: 'protocol', render: (v) => <Tag color="purple">{v}</Tag> },
+                          { title: 'Số bản ghi', dataIndex: 'count' },
+                        ]}
+                      />
+                    </Card>
+                  </Col>
+                  <Col span={8}>
+                    <Card title="Top IP Nguồn Hoạt Động (Source IPs)">
+                      <Table
+                        rowKey="ip"
+                        size="small"
+                        pagination={false}
+                        dataSource={networkData.top_source_ips || []}
+                        columns={[
+                          { title: 'Source IP', dataIndex: 'ip', render: (v) => <Tag color="volcano">{v}</Tag> },
+                          { title: 'Số sự kiện', dataIndex: 'count' },
                         ]}
                       />
                     </Card>
                   </Col>
                 </Row>
-                <Card title="Danh sách các kết nối SSH ghi nhận từ /var/log/auth.log">
+
+                <Card title="Chữ ký Phát hiện Xâm nhập Mạng (Suricata IDS Signatures)">
+                  <Table
+                    rowKey="signature"
+                    size="small"
+                    pagination={false}
+                    dataSource={networkData.suricata_signatures || []}
+                    columns={[
+                      {
+                        title: 'Chữ ký tấn công (IDS Signature)',
+                        dataIndex: 'signature',
+                        render: (v) => <Tag color="magenta">{v}</Tag>,
+                      },
+                      { title: 'Số lần phát hiện', dataIndex: 'count', width: 150 },
+                    ]}
+                  />
+                </Card>
+
+                <Card title="Nhật ký Lưu lượng & Sự kiện Mạng Đa Nguồn (SSH + UFW Firewall + Suricata IDS)">
                   <Table
                     rowKey="id"
                     size="small"
-                    dataSource={networkData.recent_connections}
+                    dataSource={networkData.recent_connections || []}
                     columns={[
-                      { title: 'Thời gian', dataIndex: 'timestamp', render: (v) => <Text code>{v}</Text> },
-                      { title: 'Source IP', dataIndex: 'source_ip', render: (v) => <Tag color="volcano">{v}</Tag> },
-                      { title: 'Source Port', dataIndex: 'source_port' },
-                      { title: 'Dest IP (Host)', dataIndex: 'dest_ip', render: (v) => <Tag color="cyan">{v}</Tag> },
-                      { title: 'Protocol / Port', dataIndex: 'protocol', render: (v) => `${v} (22)` },
-                      { title: 'User', dataIndex: 'user', render: (v) => <Tag color="green">{v}</Tag> },
+                      { title: 'Thời gian', dataIndex: 'timestamp', width: 205, render: (v) => <Text code>{v}</Text> },
+                      {
+                        title: 'Nguồn',
+                        dataIndex: 'log_group',
+                        width: 100,
+                        render: (v) => {
+                          const c = v === 'ufw' ? 'volcano' : v === 'suricata' ? 'magenta' : v === 'auth' ? 'gold' : 'blue';
+                          return <Tag color={c}>{(v || 'other').toUpperCase()}</Tag>;
+                        },
+                      },
+                      {
+                        title: 'Source IP:Port',
+                        width: 165,
+                        render: (_, r) =>
+                          r.source_ip ? (
+                            <Tag color="volcano">{`${r.source_ip}${r.source_port ? `:${r.source_port}` : ''}`}</Tag>
+                          ) : (
+                            '-'
+                          ),
+                      },
+                      {
+                        title: 'Dest IP:Port',
+                        width: 165,
+                        render: (_, r) =>
+                          r.dest_ip ? (
+                            <Tag color="cyan">{`${r.dest_ip}${r.dest_port ? `:${r.dest_port}` : ''}`}</Tag>
+                          ) : (
+                            '-'
+                          ),
+                      },
+                      { title: 'Giao thức', dataIndex: 'protocol', width: 95, render: (v) => <Tag color="purple">{v}</Tag> },
+                      {
+                        title: 'Chi tiết Hành động / IDS Signature',
+                        ellipsis: true,
+                        render: (_, r) => {
+                          if (r.ids_signature) {
+                            return <Tag color="magenta">{`[SID:${r.ids_signature_id || ''}] ${r.ids_signature}`}</Tag>;
+                          }
+                          if (r.firewall_action) {
+                            return (
+                              <Tag color={r.firewall_action === 'BLOCK' ? 'red' : 'green'}>
+                                {`UFW ${r.firewall_action}`}
+                              </Tag>
+                            );
+                          }
+                          return (
+                            <Space size={4}>
+                              {r.event_action && <Tag color="blue">{r.event_action}</Tag>}
+                              {r.user && <Tag color="green">{r.user}</Tag>}
+                            </Space>
+                          );
+                        },
+                      },
                       {
                         title: 'Kết quả',
                         dataIndex: 'outcome',
-                        render: (v) => <Tag color={v === 'success' ? 'green' : 'red'}>{v}</Tag>,
+                        width: 95,
+                        render: (v) => (
+                          <Tag color={v === 'success' ? 'green' : v === 'failure' ? 'red' : 'default'}>
+                            {v || '-'}
+                          </Tag>
+                        ),
+                      },
+                      {
+                        title: 'Chi tiết',
+                        width: 85,
+                        render: (_, r) => (
+                          <Button size="small" onClick={() => openEventDetail(r.id)}>
+                            JSON
+                          </Button>
+                        ),
                       },
                     ]}
                   />
@@ -612,33 +847,98 @@ export default function App() {
             )}
 
             {activeTab === 'rules' && (
-              <Card title="Quản lý Bộ luật Phát hiện (Detection Rules)">
+              <Card
+                title="Quản lý Bộ luật Phát hiện & Tương quan (Detection & Correlation Rules)"
+                extra={
+                  <Button
+                    type="primary"
+                    icon={<PlusOutlined />}
+                    onClick={() => {
+                      setEditingRule(null);
+                      setRuleModalOpen(true);
+                    }}
+                  >
+                    Tạo Rule mới
+                  </Button>
+                }
+              >
                 <Table
                   rowKey="id"
                   loading={loading}
                   dataSource={rulesData}
+                  size="small"
                   columns={[
-                    { title: 'Mã Rule', dataIndex: 'id', width: 110, render: (v) => <Text strong>{v}</Text> },
-                    { title: 'Tên Rule', dataIndex: 'name', width: 240 },
-                    { title: 'Mô tả', dataIndex: 'description' },
-                    { title: 'Nguồn Log', dataIndex: 'log_source', width: 150, render: (v) => <Text code>{v}</Text> },
+                    { title: 'Mã Rule', dataIndex: 'id', width: 135, render: (v) => <Text strong>{v}</Text> },
+                    { title: 'Tên Rule', dataIndex: 'name', width: 220 },
+                    {
+                      title: 'Cấp độ & Ngưỡng',
+                      key: 'rule_type',
+                      width: 160,
+                      render: (_, r) => (
+                        <div>
+                          <Tag color={RULE_TYPE_COLORS[r.rule_type] || 'blue'}>
+                            {(r.rule_type || 'single').toUpperCase()}
+                          </Tag>
+                          {r.rule_type !== 'single' && (
+                            <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                              {`>= ${r.threshold_count} lần / ${r.window_seconds}s`}
+                            </div>
+                          )}
+                        </div>
+                      ),
+                    },
+                    {
+                      title: 'Điều kiện khớp (ECS)',
+                      dataIndex: 'condition',
+                      ellipsis: true,
+                      render: (v, r) => <Text code>{v || r.description}</Text>,
+                    },
                     {
                       title: 'Severity',
                       dataIndex: 'severity',
-                      width: 100,
+                      width: 95,
                       render: (v) => <Tag color={SEVERITY_COLORS[v]}>{v}</Tag>,
                     },
                     {
-                      title: 'Số bản ghi khớp',
+                      title: 'Alerts khớp',
                       dataIndex: 'matched_alerts_count',
-                      width: 140,
-                      render: (v) => <Tag color="blue">{v} events</Tag>,
+                      width: 110,
+                      render: (v) => <Tag color="blue">{v} alerts</Tag>,
                     },
                     {
-                      title: 'Trạng thái',
+                      title: 'Bật/Tắt',
                       dataIndex: 'enabled',
-                      width: 110,
-                      render: (v, r) => <Switch checked={v} onChange={(c) => handleRuleToggle(r.id, c)} />,
+                      width: 85,
+                      render: (v, r) => <Switch size="small" checked={v} onChange={(c) => handleRuleToggle(r.id, c)} />,
+                    },
+                    {
+                      title: 'Thao tác',
+                      key: 'actions',
+                      width: 130,
+                      render: (_, r) => (
+                        <Space size={6}>
+                          <Button
+                            size="small"
+                            icon={<EditOutlined />}
+                            onClick={() => {
+                              setEditingRule(r);
+                              setRuleModalOpen(true);
+                            }}
+                          >
+                            Sửa
+                          </Button>
+                          {!r.is_builtin && (
+                            <Popconfirm
+                              title="Xóa Rule tự tạo này?"
+                              onConfirm={() => handleRuleDelete(r.id)}
+                              okText="Xóa"
+                              cancelText="Hủy"
+                            >
+                              <Button size="small" danger icon={<DeleteOutlined />} />
+                            </Popconfirm>
+                          )}
+                        </Space>
+                      ),
                     },
                   ]}
                 />
@@ -667,6 +967,16 @@ export default function App() {
                       <Descriptions.Item label="Tổng số Raw Documents">
                         {health.elasticsearch?.total_raw_documents?.toLocaleString()}
                       </Descriptions.Item>
+                      <Descriptions.Item label="Normalized Events (siem-events-*)">
+                        <Tag color="cyan">
+                          {health.elasticsearch?.total_normalized_events?.toLocaleString() || 0}
+                        </Tag>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Persisted Alerts (siem-alerts)">
+                        <Tag color="red">
+                          {health.elasticsearch?.total_persisted_alerts?.toLocaleString() || 0}
+                        </Tag>
+                      </Descriptions.Item>
                     </Descriptions>
                   </Card>
                 </Col>
@@ -693,6 +1003,14 @@ export default function App() {
                       <Descriptions.Item label="Trạng thái">
                         <Tag color="green">{health.backend?.status?.toUpperCase()}</Tag>
                       </Descriptions.Item>
+                      <Descriptions.Item label="Background Worker">
+                        <Tag color={health.backend?.worker?.worker_running ? 'processing' : 'default'}>
+                          {health.backend?.worker?.worker_running ? 'ACTIVE (5s polling)' : 'IDLE'}
+                        </Tag>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Chu kỳ Worker đã chạy">
+                        {health.backend?.worker?.cycles_completed ?? 0} cycles
+                      </Descriptions.Item>
                       <Descriptions.Item label="Thời điểm kiểm tra">
                         <Text code>{health.checked_at}</Text>
                       </Descriptions.Item>
@@ -706,14 +1024,45 @@ export default function App() {
       </Layout>
 
       <Drawer
-        title={`Chi tiết Sự kiện Bảo mật: ${selectedEvent?.id || ''}`}
-        width={720}
+        title={`Chi tiết Sự kiện & Tương quan: ${selectedEvent?.id || ''}`}
+        width={740}
         open={!!selectedEvent}
-        onClose={() => setSelectedEvent(null)}
+        onClose={() => {
+          setSelectedEvent(null);
+          setSelectedAlertTimeline(null);
+        }}
       >
         {selectedEvent && (
           <Tabs
             items={[
+              ...(selectedAlertTimeline && selectedAlertTimeline.length > 0
+                ? [
+                    {
+                      key: 'timeline',
+                      label: `Chuỗi Tương quan (${selectedAlertTimeline.length} bước)`,
+                      children: (
+                        <Timeline
+                          style={{ marginTop: 12 }}
+                          items={selectedAlertTimeline.map((step) => ({
+                            color: step.outcome === 'failure' ? 'red' : 'green',
+                            children: (
+                              <div>
+                                <Space size={6}>
+                                  <Text code>{step.timestamp}</Text>
+                                  <Tag color={step.outcome === 'failure' ? 'red' : 'green'}>
+                                    {step.stage}
+                                  </Tag>
+                                  <Text type="secondary">({step.event_id})</Text>
+                                </Space>
+                                <div style={{ marginTop: 4 }}>{step.summary}</div>
+                              </div>
+                            ),
+                          }))}
+                        />
+                      ),
+                    },
+                  ]
+                : []),
               {
                 key: 'normalized',
                 label: 'Dữ liệu đã chuẩn hóa (Normalized / ECS)',
@@ -726,6 +1075,13 @@ export default function App() {
                     </Descriptions.Item>
                     <Descriptions.Item label="Thời điểm tiếp nhận (Ingested At)">
                       <Text code>{selectedEvent.ingested_at}</Text>
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Độ trễ tiếp nhận (Ingestion Lag)">
+                      {selectedEvent.ingestion_lag_ms != null ? (
+                        <Tag color="blue">{selectedEvent.ingestion_lag_ms} ms</Tag>
+                      ) : (
+                        '-'
+                      )}
                     </Descriptions.Item>
                     <Descriptions.Item label="Host">{`${selectedEvent.host_hostname} (${selectedEvent.host_ip})`}</Descriptions.Item>
                     <Descriptions.Item label="File nguồn">{selectedEvent.log_file}</Descriptions.Item>
@@ -740,6 +1096,28 @@ export default function App() {
                         ? `${selectedEvent.source_ip}:${selectedEvent.source_port || ''}`
                         : '-'}
                     </Descriptions.Item>
+                    {selectedEvent.dest_port && (
+                      <Descriptions.Item label="Dest IP / Port / Protocol">
+                        {`${selectedEvent.dest_ip || selectedEvent.host_ip || '-'}:${selectedEvent.dest_port} (${selectedEvent.network_protocol || 'TCP'})`}
+                      </Descriptions.Item>
+                    )}
+                    {selectedEvent.firewall_action && (
+                      <Descriptions.Item label="Firewall Action">
+                        <Tag color={selectedEvent.firewall_action === 'BLOCK' ? 'red' : 'green'}>
+                          {selectedEvent.firewall_action}
+                        </Tag>
+                      </Descriptions.Item>
+                    )}
+                    {selectedEvent.ids_signature && (
+                      <Descriptions.Item label="Suricata IDS Signature">
+                        <Tag color="magenta">{`[SID:${selectedEvent.ids_signature_id || '?'}] ${selectedEvent.ids_signature}`}</Tag>
+                        {selectedEvent.ids_category && (
+                          <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 4 }}>
+                            {`${selectedEvent.ids_category} (Severity ${selectedEvent.ids_severity ?? '-'})`}
+                          </div>
+                        )}
+                      </Descriptions.Item>
+                    )}
                     <Descriptions.Item label="Event Category / Action / Outcome">
                       {`${selectedEvent.event_category || '-'} / ${selectedEvent.event_action || '-'} / ${
                         selectedEvent.event_outcome || '-'
@@ -770,6 +1148,17 @@ export default function App() {
           />
         )}
       </Drawer>
+
+      <RuleModal
+        open={ruleModalOpen}
+        editingRule={editingRule}
+        submitting={ruleSubmitting}
+        onCancel={() => {
+          setRuleModalOpen(false);
+          setEditingRule(null);
+        }}
+        onSubmit={handleRuleSubmit}
+      />
     </ConfigProvider>
   );
 }
