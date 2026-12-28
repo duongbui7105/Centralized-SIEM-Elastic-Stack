@@ -3,6 +3,7 @@
 from typing import Any, Dict, List, Optional
 from fastapi import HTTPException
 from app.core.config import settings
+from app.core.time_utils import build_time_filter
 from app.services.es_service import es_service
 
 
@@ -23,10 +24,15 @@ async def query_normalized_events(
     q: Optional[str] = None,
     log_file: Optional[str] = None,
     host: Optional[str] = None,
+    time_range: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Truy vấn phân trang & lọc trên index đã chuẩn hóa siem-events-*."""
     must: List[Dict[str, Any]] = []
     filter_clauses: List[Dict[str, Any]] = []
+
+    tf = build_time_filter("timestamp", time_range)
+    if tf:
+        filter_clauses.append(tf)
 
     if q and q.strip():
         kw = q.strip()
