@@ -1,31 +1,14 @@
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api';
-export const TOKEN_STORAGE_KEY = 'siem_access_token';
-
-function getAuthHeaders(extra = {}) {
-  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
-  return {
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...extra,
-  };
-}
-
-function handleUnauthorized(status, path) {
-  if (status === 401 && path !== '/auth/login') {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-    window.dispatchEvent(new Event('siem-unauthorized'));
-  }
-}
 
 async function request(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
-    headers: getAuthHeaders({
+    headers: {
       'Content-Type': 'application/json',
       ...(options.headers || {}),
-    }),
+    },
   });
   if (!res.ok) {
-    handleUnauthorized(res.status, path);
     let errText = `HTTP ${res.status}`;
     try {
       const data = await res.json();
@@ -41,10 +24,8 @@ async function request(path, options = {}) {
 export async function downloadFile(path, filename) {
   const res = await fetch(`${API_BASE}${path}`, {
     method: 'GET',
-    headers: getAuthHeaders(),
   });
   if (!res.ok) {
-    handleUnauthorized(res.status, path);
     let errText = `HTTP ${res.status}`;
     try {
       const data = await res.json();
@@ -66,12 +47,6 @@ export async function downloadFile(path, filename) {
 }
 
 export const siemApi = {
-  login: (username, password) =>
-    request('/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password }),
-    }),
-  getMe: () => request('/auth/me'),
   getHealth: () => request('/system/health'),
   getOverview: (excludeNoise = true, timeRange = 'all') => {
     const params = new URLSearchParams({
@@ -103,10 +78,10 @@ export const siemApi = {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
-  addAlertNote: (alertId, note) =>
+  addAlertNote: (alertId, note, author = 'SOC Analyst') =>
     request(`/alerts/${encodeURIComponent(alertId)}/notes`, {
       method: 'POST',
-      body: JSON.stringify({ note }),
+      body: JSON.stringify({ note, author }),
     }),
   exportAlerts: ({ format = 'csv', severity = '', status = '', timeRange = 'all' } = {}) => {
     const params = new URLSearchParams({ format, time_range: timeRange || 'all' });

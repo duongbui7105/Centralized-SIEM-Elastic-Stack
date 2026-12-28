@@ -15,12 +15,6 @@ class Settings(BaseSettings):
     WORKER_INTERVAL_SECONDS: int = 5
     WORKER_BATCH_SIZE: int = 500
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
-    JWT_SECRET_KEY: str = "siem-project3-dev-jwt-secret-change-in-env"
-    JWT_EXPIRE_MINUTES: int = 480
-    SOC_ADMIN_USERNAME: str = "soc_admin"
-    SOC_ADMIN_PASSWORD: str = "SiEm@2026!"
-    SOC_ANALYST_USERNAME: str = "analyst"
-    SOC_ANALYST_PASSWORD: str = "Analyst@2026!"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

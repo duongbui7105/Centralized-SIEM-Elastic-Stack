@@ -23,7 +23,6 @@ import {
   Timeline,
   Popconfirm,
   List,
-  Spin,
   message,
   theme,
 } from 'antd';
@@ -40,13 +39,10 @@ import {
   EditOutlined,
   DeleteOutlined,
   DownloadOutlined,
-  LogoutOutlined,
-  UserOutlined,
   ClockCircleOutlined,
 } from '@ant-design/icons';
-import { siemApi, TOKEN_STORAGE_KEY } from './services/api';
+import { siemApi } from './services/api';
 import RuleModal from './components/RuleModal';
-import LoginScreen from './components/LoginScreen';
 import { HorizontalBarList, ResourceGauge, TimeSeriesBarChart } from './components/Charts';
 
 const { Header, Sider, Content } = Layout;
@@ -92,9 +88,6 @@ function formatUptime(seconds) {
 }
 
 export default function App() {
-  const [authUser, setAuthUser] = useState(null);
-  const [authChecking, setAuthChecking] = useState(true);
-
   const [activeTab, setActiveTab] = useState('overview');
   const [timeRange, setTimeRange] = useState('all');
   const [autoRefresh, setAutoRefresh] = useState(false);
@@ -106,6 +99,7 @@ export default function App() {
   const [selectedEvent, setSelectedEvent] = useState(null);
   const [selectedAlert, setSelectedAlert] = useState(null);
   const [selectedAlertTimeline, setSelectedAlertTimeline] = useState(null);
+  const [noteAuthor, setNoteAuthor] = useState('SOC Analyst');
   const [noteInput, setNoteInput] = useState('');
   const [noteSubmitting, setNoteSubmitting] = useState(false);
 
@@ -118,48 +112,6 @@ export default function App() {
   const [networkData, setNetworkData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState(null);
-
-  useEffect(() => {
-    const onUnauthorized = () => {
-      setAuthUser(null);
-      message.warning('Phiên đăng nhập đã hết hạn hoặc không hợp lệ. Vui lòng đăng nhập lại.');
-    };
-    window.addEventListener('siem-unauthorized', onUnauthorized);
-    return () => window.removeEventListener('siem-unauthorized', onUnauthorized);
-  }, []);
-
-  useEffect(() => {
-    const token = localStorage.getItem(TOKEN_STORAGE_KEY);
-    if (!token) {
-      setAuthChecking(false);
-      return;
-    }
-    siemApi
-      .getMe()
-      .then((res) => setAuthUser(res.user))
-      .catch(() => {
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
-        setAuthUser(null);
-      })
-      .finally(() => setAuthChecking(false));
-  }, []);
-
-  const handleLogin = async (username, password) => {
-    const res = await siemApi.login(username, password);
-    localStorage.setItem(TOKEN_STORAGE_KEY, res.access_token);
-    setAuthUser(res.user);
-    message.success(`Đăng nhập thành công (${res.user.username} - ${res.user.role.toUpperCase()})`);
-  };
-
-  const handleLogout = () => {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-    setAuthUser(null);
-    setAutoRefresh(false);
-    setSelectedEvent(null);
-    setSelectedAlert(null);
-    setSelectedAlertTimeline(null);
-    message.info('Đã đăng xuất khỏi SOC Console.');
-  };
 
   const loadHealthAndOverview = useCallback(
     async (silent = false) => {
@@ -250,21 +202,19 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!authUser) return;
     loadHealthAndOverview();
-  }, [authUser, loadHealthAndOverview]);
+  }, [loadHealthAndOverview]);
 
   useEffect(() => {
-    if (!authUser) return;
     if (activeTab === 'events') loadEvents(1, eventsData.pageSize);
     if (activeTab === 'alerts') loadAlerts();
     if (activeTab === 'rules') loadRules();
     if (activeTab === 'network') loadNetwork();
     if (activeTab === 'monitoring') loadHealthAndOverview();
-  }, [authUser, activeTab, timeRange]);
+  }, [activeTab, timeRange]);
 
   useEffect(() => {
-    if (!authUser || !autoRefresh) return undefined;
+    if (!autoRefresh) return undefined;
     const timer = setInterval(() => {
       loadHealthAndOverview(true);
       if (activeTab === 'events') loadEvents(eventsData.page, eventsData.pageSize, true);
@@ -274,7 +224,6 @@ export default function App() {
     }, 10000);
     return () => clearInterval(timer);
   }, [
-    authUser,
     autoRefresh,
     activeTab,
     eventsData.page,
@@ -308,7 +257,8 @@ export default function App() {
     }
     setNoteSubmitting(true);
     try {
-      const res = await siemApi.addAlertNote(selectedAlert.id, trimmed);
+      const author = noteAuthor.trim() || 'SOC Analyst';
+      const res = await siemApi.addAlertNote(selectedAlert.id, trimmed, author);
       const updatedNotes = res.analyst_notes || [];
       setSelectedAlert({ ...selectedAlert, analyst_notes: updatedNotes, updated_at: res.updated_at });
       setAlertsData((prev) => ({
@@ -489,7 +439,6 @@ export default function App() {
     },
   ];
 
-  const isAdmin = authUser?.role === 'admin';
   const drawerOpen = Boolean(selectedEvent || selectedAlert);
 
   const drawerTabItems = [];
@@ -568,6 +517,15 @@ export default function App() {
               )}
             />
             <div style={{ marginTop: 12 }}>
+              <Input
+                size="small"
+                addonBefore="Người ghi chú"
+                value={noteAuthor}
+                onChange={(e) => setNoteAuthor(e.target.value)}
+                placeholder="SOC Analyst"
+                maxLength={60}
+                style={{ marginBottom: 8, maxWidth: 320 }}
+              />
               <Input.TextArea
                 rows={3}
                 value={noteInput}
@@ -712,22 +670,7 @@ export default function App() {
         },
       }}
     >
-      {authChecking ? (
-        <div
-          style={{
-            minHeight: '100vh',
-            background: '#0b1120',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <Spin size="large" tip="Đang xác thực phiên SOC..." />
-        </div>
-      ) : !authUser ? (
-        <LoginScreen onLogin={handleLogin} />
-      ) : (
-        <Layout style={{ minHeight: '100vh' }}>
+      <Layout style={{ minHeight: '100vh' }}>
           <Sider width={245} style={{ background: '#0f172a', borderRight: '1px solid #1e293b' }}>
             <div style={{ padding: '18px 16px', borderBottom: '1px solid #1e293b' }}>
               <Title level={4} style={{ margin: 0, color: '#60a5fa' }}>
@@ -812,16 +755,6 @@ export default function App() {
                   }}
                 >
                   Làm mới
-                </Button>
-                <Space size={6}>
-                  <UserOutlined style={{ color: '#60a5fa' }} />
-                  <Text strong style={{ fontSize: 12 }}>{authUser.username}</Text>
-                  <Tag color={isAdmin ? 'gold' : 'cyan'} style={{ margin: 0 }}>
-                    {authUser.role.toUpperCase()}
-                  </Tag>
-                </Space>
-                <Button size="small" icon={<LogoutOutlined />} onClick={handleLogout}>
-                  Đăng xuất
                 </Button>
               </Space>
             </Header>
@@ -1323,122 +1256,108 @@ export default function App() {
               )}
 
               {activeTab === 'rules' && (
-                <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-                  {!isAdmin && (
-                    <Alert
-                      type="warning"
-                      showIcon
-                      message="Chế độ Chỉ đọc (RBAC: ANALYST)"
-                      description="Tài khoản analyst chỉ có quyền xem Detection Rules. Để tạo, sửa, bật/tắt hoặc xóa luật, vui lòng đăng nhập bằng tài khoản Quản trị viên (soc_admin)."
-                    />
-                  )}
-                  <Card
-                    title="Quản lý Bộ luật Phát hiện & Tương quan (Detection & Correlation Rules)"
-                    extra={
-                      <Button
-                        type="primary"
-                        icon={<PlusOutlined />}
-                        disabled={!isAdmin}
-                        onClick={() => {
-                          setEditingRule(null);
-                          setRuleModalOpen(true);
-                        }}
-                      >
-                        Tạo Rule mới
-                      </Button>
-                    }
-                  >
-                    <Table
-                      rowKey="id"
-                      loading={loading}
-                      dataSource={rulesData}
-                      size="small"
-                      columns={[
-                        { title: 'Mã Rule', dataIndex: 'id', width: 135, render: (v) => <Text strong>{v}</Text> },
-                        { title: 'Tên Rule', dataIndex: 'name', width: 220 },
-                        {
-                          title: 'Cấp độ & Ngưỡng',
-                          key: 'rule_type',
-                          width: 160,
-                          render: (_, r) => (
-                            <div>
-                              <Tag color={RULE_TYPE_COLORS[r.rule_type] || 'blue'}>
-                                {(r.rule_type || 'single').toUpperCase()}
-                              </Tag>
-                              {r.rule_type !== 'single' && (
-                                <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                                  {`>= ${r.threshold_count} lần / ${r.window_seconds}s`}
-                                </div>
-                              )}
-                            </div>
-                          ),
-                        },
-                        {
-                          title: 'Điều kiện khớp (ECS)',
-                          dataIndex: 'condition',
-                          ellipsis: true,
-                          render: (v, r) => <Text code>{v || r.description}</Text>,
-                        },
-                        {
-                          title: 'Severity',
-                          dataIndex: 'severity',
-                          width: 95,
-                          render: (v) => <Tag color={SEVERITY_COLORS[v]}>{v}</Tag>,
-                        },
-                        {
-                          title: 'Alerts khớp',
-                          dataIndex: 'matched_alerts_count',
-                          width: 110,
-                          render: (v) => <Tag color="blue">{v} alerts</Tag>,
-                        },
-                        {
-                          title: 'Bật/Tắt',
-                          dataIndex: 'enabled',
-                          width: 85,
-                          render: (v, r) => (
-                            <Switch
+                <Card
+                  title="Quản lý Bộ luật Phát hiện & Tương quan (Detection & Correlation Rules)"
+                  extra={
+                    <Button
+                      type="primary"
+                      icon={<PlusOutlined />}
+                      onClick={() => {
+                        setEditingRule(null);
+                        setRuleModalOpen(true);
+                      }}
+                    >
+                      Tạo Rule mới
+                    </Button>
+                  }
+                >
+                  <Table
+                    rowKey="id"
+                    loading={loading}
+                    dataSource={rulesData}
+                    size="small"
+                    columns={[
+                      { title: 'Mã Rule', dataIndex: 'id', width: 135, render: (v) => <Text strong>{v}</Text> },
+                      { title: 'Tên Rule', dataIndex: 'name', width: 220 },
+                      {
+                        title: 'Cấp độ & Ngưỡng',
+                        key: 'rule_type',
+                        width: 160,
+                        render: (_, r) => (
+                          <div>
+                            <Tag color={RULE_TYPE_COLORS[r.rule_type] || 'blue'}>
+                              {(r.rule_type || 'single').toUpperCase()}
+                            </Tag>
+                            {r.rule_type !== 'single' && (
+                              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                                {`>= ${r.threshold_count} lần / ${r.window_seconds}s`}
+                              </div>
+                            )}
+                          </div>
+                        ),
+                      },
+                      {
+                        title: 'Điều kiện khớp (ECS)',
+                        dataIndex: 'condition',
+                        ellipsis: true,
+                        render: (v, r) => <Text code>{v || r.description}</Text>,
+                      },
+                      {
+                        title: 'Severity',
+                        dataIndex: 'severity',
+                        width: 95,
+                        render: (v) => <Tag color={SEVERITY_COLORS[v]}>{v}</Tag>,
+                      },
+                      {
+                        title: 'Alerts khớp',
+                        dataIndex: 'matched_alerts_count',
+                        width: 110,
+                        render: (v) => <Tag color="blue">{v} alerts</Tag>,
+                      },
+                      {
+                        title: 'Bật/Tắt',
+                        dataIndex: 'enabled',
+                        width: 85,
+                        render: (v, r) => (
+                          <Switch
+                            size="small"
+                            checked={v}
+                            onChange={(c) => handleRuleToggle(r.id, c)}
+                          />
+                        ),
+                      },
+                      {
+                        title: 'Thao tác',
+                        key: 'actions',
+                        width: 130,
+                        render: (_, r) => (
+                          <Space size={6}>
+                            <Button
                               size="small"
-                              checked={v}
-                              disabled={!isAdmin}
-                              onChange={(c) => handleRuleToggle(r.id, c)}
-                            />
-                          ),
-                        },
-                        {
-                          title: 'Thao tác',
-                          key: 'actions',
-                          width: 130,
-                          render: (_, r) => (
-                            <Space size={6}>
-                              <Button
-                                size="small"
-                                icon={<EditOutlined />}
-                                disabled={!isAdmin}
-                                onClick={() => {
-                                  setEditingRule(r);
-                                  setRuleModalOpen(true);
-                                }}
+                              icon={<EditOutlined />}
+                              onClick={() => {
+                                setEditingRule(r);
+                                setRuleModalOpen(true);
+                              }}
+                            >
+                              Sửa
+                            </Button>
+                            {!r.is_builtin && (
+                              <Popconfirm
+                                title="Xóa Rule tự tạo này?"
+                                onConfirm={() => handleRuleDelete(r.id)}
+                                okText="Xóa"
+                                cancelText="Hủy"
                               >
-                                Sửa
-                              </Button>
-                              {!r.is_builtin && (
-                                <Popconfirm
-                                  title="Xóa Rule tự tạo này?"
-                                  onConfirm={() => handleRuleDelete(r.id)}
-                                  okText="Xóa"
-                                  cancelText="Hủy"
-                                  disabled={!isAdmin}
-                                >
-                                  <Button size="small" danger disabled={!isAdmin} icon={<DeleteOutlined />} />
-                                </Popconfirm>
-                              )}
-                            </Space>
-                          ),
-                        },
-                      ]}
-                    />
-                  </Card>
-                </Space>
+                                <Button size="small" danger icon={<DeleteOutlined />} />
+                              </Popconfirm>
+                            )}
+                          </Space>
+                        ),
+                      },
+                    ]}
+                  />
+                </Card>
               )}
 
               {activeTab === 'monitoring' && health && (
@@ -1617,7 +1536,6 @@ export default function App() {
             </Content>
           </Layout>
         </Layout>
-      )}
 
       <Drawer
         title={`Chi tiết Sự kiện & Điều tra Sự cố: ${selectedAlert?.id || selectedEvent?.id || ''}`}

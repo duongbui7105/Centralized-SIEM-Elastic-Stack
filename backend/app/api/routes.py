@@ -4,16 +4,10 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 from app.core.config import settings
-from app.core.security import (
-    authenticate_user,
-    create_access_token,
-    get_current_user,
-    require_admin,
-)
 from app.core.time_utils import build_time_filter, resolve_time_range
 from app.services.es_service import es_service
 from app.services.index_init import initialize_siem_indices
@@ -43,46 +37,17 @@ from app.siem.worker import siem_worker
 router = APIRouter(prefix="/api")
 
 
-class LoginPayload(BaseModel):
-    username: str
-    password: str
-
-
 class AlertStatusUpdate(BaseModel):
     status: str
 
 
 class AlertNoteCreate(BaseModel):
     note: str
+    author: Optional[str] = "SOC Analyst"
 
 
 class RuleToggleUpdate(BaseModel):
     enabled: bool
-
-
-@router.post("/auth/login")
-async def login(payload: LoginPayload) -> Dict[str, Any]:
-    """Đăng nhập hệ thống SOC và cấp JWT HS256 Bearer Token."""
-    user = authenticate_user(payload.username, payload.password)
-    if not user:
-        raise HTTPException(status_code=401, detail="Tên đăng nhập hoặc mật khẩu không đúng.")
-    token = create_access_token(
-        username=user["username"],
-        role=user["role"],
-        full_name=user["full_name"],
-    )
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "expires_in_minutes": settings.JWT_EXPIRE_MINUTES,
-        "user": user,
-    }
-
-
-@router.get("/auth/me")
-async def get_me(current_user: Dict[str, str] = Depends(get_current_user)) -> Dict[str, Any]:
-    """Lấy thông tin tài khoản SOC hiện tại từ JWT Token."""
-    return {"user": current_user}
 
 
 @router.get("/system/health")
@@ -344,7 +309,6 @@ async def export_alerts_report(
     severity: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     time_range: Optional[str] = Query("all"),
-    current_user: Dict[str, str] = Depends(get_current_user),
 ) -> Response:
     """Xuất báo cáo danh sách Security Alerts theo bộ lọc dưới dạng CSV hoặc JSON."""
     data = await list_alerts_from_es(severity=severity, status=status, time_range=time_range, size=1000)
@@ -354,7 +318,7 @@ async def export_alerts_report(
     if format == "json":
         payload = {
             "exported_at": datetime.now(timezone.utc).isoformat(),
-            "exported_by": current_user["username"],
+            "exported_by": "SOC Analyst",
             "filters": {"severity": severity or "all", "status": status or "all", "time_range": time_range or "all"},
             "total": len(items),
             "items": items,
@@ -377,7 +341,6 @@ async def export_alerts_report(
 async def export_single_alert(
     alert_id: str,
     format: str = Query("json", pattern="^(csv|json)$"),
-    current_user: Dict[str, str] = Depends(get_current_user),
 ) -> Response:
     """Xuất hồ sơ điều tra chi tiết 1 sự cố (Incident Report) kèm Timeline & Analyst Notes."""
     alert = await get_alert_by_id(alert_id)
@@ -393,7 +356,7 @@ async def export_single_alert(
 
     payload = {
         "exported_at": datetime.now(timezone.utc).isoformat(),
-        "exported_by": current_user["username"],
+        "exported_by": "SOC Analyst",
         "incident": alert,
     }
     return Response(
@@ -407,13 +370,13 @@ async def export_single_alert(
 async def add_alert_note(
     alert_id: str,
     payload: AlertNoteCreate,
-    current_user: Dict[str, str] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Lưu ghi chú điều tra của Analyst (tự gắn author từ JWT Token)."""
+    """Lưu ghi chú điều tra của Analyst vào mảng nested analyst_notes."""
+    author = (payload.author or "SOC Analyst").strip() or "SOC Analyst"
     return await add_alert_note_in_es(
         alert_id=alert_id,
         note=payload.note,
-        author=current_user["username"],
+        author=author,
     )
 
 
@@ -421,12 +384,9 @@ async def add_alert_note(
 async def update_alert_status(
     alert_id: str,
     payload: AlertStatusUpdate,
-    current_user: Dict[str, str] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Cập nhật bền vững trạng thái Alert (New, Investigating, Resolved, False Positive) vào siem-alerts."""
-    result = await update_alert_status_in_es(alert_id=alert_id, new_status=payload.status)
-    result["updated_by"] = current_user["username"]
-    return result
+    return await update_alert_status_in_es(alert_id=alert_id, new_status=payload.status)
 
 
 @router.get("/rules")
@@ -437,40 +397,26 @@ async def list_rules() -> Dict[str, Any]:
 
 
 @router.post("/rules")
-async def create_rule(
-    payload: RuleUpsertPayload,
-    current_user: Dict[str, str] = Depends(require_admin),
-) -> Dict[str, Any]:
-    """Tạo mới một Detection / Correlation Rule trực tiếp từ Website (chỉ admin)."""
+async def create_rule(payload: RuleUpsertPayload) -> Dict[str, Any]:
+    """Tạo mới một Detection / Correlation Rule trực tiếp từ Website."""
     return await create_rule_in_es(payload.model_dump())
 
 
 @router.put("/rules/{rule_id}")
-async def update_rule(
-    rule_id: str,
-    payload: RuleUpsertPayload,
-    current_user: Dict[str, str] = Depends(require_admin),
-) -> Dict[str, Any]:
-    """Cập nhật ngưỡng, cửa sổ thời gian, mức độ hoặc điều kiện của Rule hiện có (chỉ admin)."""
+async def update_rule(rule_id: str, payload: RuleUpsertPayload) -> Dict[str, Any]:
+    """Cập nhật ngưỡng, cửa sổ thời gian, mức độ hoặc điều kiện của Rule hiện có."""
     return await update_rule_in_es(rule_id=rule_id, payload=payload.model_dump())
 
 
 @router.patch("/rules/{rule_id}")
-async def toggle_rule(
-    rule_id: str,
-    payload: RuleToggleUpdate,
-    current_user: Dict[str, str] = Depends(require_admin),
-) -> Dict[str, Any]:
-    """Bật/tắt bền vững một Detection Rule trong index siem-rules (chỉ admin)."""
+async def toggle_rule(rule_id: str, payload: RuleToggleUpdate) -> Dict[str, Any]:
+    """Bật/tắt bền vững một Detection Rule trong index siem-rules."""
     return await set_rule_enabled(rule_id=rule_id, enabled=payload.enabled)
 
 
 @router.delete("/rules/{rule_id}")
-async def delete_rule(
-    rule_id: str,
-    current_user: Dict[str, str] = Depends(require_admin),
-) -> Dict[str, Any]:
-    """Xóa một Custom Detection Rule khỏi hệ thống (chỉ admin)."""
+async def delete_rule(rule_id: str) -> Dict[str, Any]:
+    """Xóa một Custom Detection Rule khỏi hệ thống."""
     return await delete_rule_in_es(rule_id=rule_id)
 
 
@@ -631,10 +577,8 @@ async def get_network_analytics(
 
 
 @router.post("/system/bootstrap")
-async def bootstrap_siem_storage(
-    current_user: Dict[str, str] = Depends(require_admin),
-) -> Dict[str, Any]:
-    """Kích hoạt kiểm tra & khởi tạo an toàn 4 nhóm Index chuyên biệt của SIEM (chỉ admin)."""
+async def bootstrap_siem_storage() -> Dict[str, Any]:
+    """Kích hoạt kiểm tra & khởi tạo an toàn 4 nhóm Index chuyên biệt của SIEM."""
     return await initialize_siem_indices()
 
 
